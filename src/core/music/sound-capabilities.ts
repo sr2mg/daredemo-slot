@@ -20,7 +20,7 @@
  * 「8ステップ/小節・16小節・3ドラム・全装置なし」の最小プロファイルに相当する。
  */
 
-export type SoundBackendId = 'opll' | 'nes2a03' | 'pcm';
+export type SoundBackendId = 'opll' | 'nes2a03' | 'pcm' | 'synth';
 
 export interface SoundCapabilities {
   id: SoundBackendId;
@@ -39,6 +39,8 @@ export interface SoundCapabilities {
   stereo: boolean;
   /** 伴奏の同時発音(和音をそのまま鳴らせるか。falseなら単音リフに要約)。 */
   backingPolyphony: boolean;
+  /** 持続パッドとは独立したシンコペ・コードスタブ層を持てるか。 */
+  chordStabLayer: boolean;
   /**
    * ドラム語彙。chip5 = kick/snare/tom/cymbal/hat の5音(YM2413リズムモード由来)。
    * gm はさらにハットのopen/closeと拍節アクセント(DrumEvent.open/velocity、
@@ -60,6 +62,7 @@ export const SOUND_CAPABILITIES: Record<SoundBackendId, SoundCapabilities> = {
     glide: true, // ピッチイベント列で近似
     stereo: false,
     backingPolyphony: false, // 単音リフへ要約
+    chordStabLayer: true, // 6声アロケータ内で1声へ要約して鳴らす
     drumVocabulary: 'chip5',
   },
   nes2a03: {
@@ -72,6 +75,7 @@ export const SOUND_CAPABILITIES: Record<SoundBackendId, SoundCapabilities> = {
     glide: false, // ハード(2A03)は得意だがNES編曲層が未実装
     stereo: false,
     backingPolyphony: false,
+    chordStabLayer: false,
     drumVocabulary: 'chip5',
   },
   pcm: {
@@ -84,6 +88,20 @@ export const SOUND_CAPABILITIES: Record<SoundBackendId, SoundCapabilities> = {
     glide: true,
     stereo: true,
     backingPolyphony: true,
+    chordStabLayer: true,
+    drumVocabulary: 'gm',
+  },
+  synth: {
+    id: 'synth',
+    label: 'モダンシンセ（内蔵）',
+    independentArpeggio: true,
+    echoDoubling: true,
+    colorTones: true,
+    duetLayer: true,
+    glide: true,
+    stereo: true,
+    backingPolyphony: true,
+    chordStabLayer: true,
     drumVocabulary: 'gm',
   },
 };

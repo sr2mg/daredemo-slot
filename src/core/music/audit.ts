@@ -34,47 +34,76 @@ function structuralMelody(piece: Piece) {
 
 export function auditPieceInvariants(piece: Piece): AuditAnomaly[] {
   const anomalies: AuditAnomaly[] = [];
+  const sections = piece.songPlan.form.sections;
+  const activeLeadSections = sections.filter((section) => (
+    section.texture === 'normal' && !(section.mute?.includes('lead') ?? false)
+  ));
   const structural = structuralMelody(piece);
-  if (structural.length === 0) {
-    return [{ kind: 'melody-empty', detail: 'ループ本体に構造音がない' }];
-  }
+  if (activeLeadSections.length > 0) {
+    if (structural.length === 0) {
+      return [{ kind: 'melody-empty', detail: 'ループ本体に構造音がない' }];
+    }
 
-  // 2小節（8拍）を超える完全な旋律不在は、意図した「間」を超えた欠落として扱う
-  let maxGap = structural[0]!.beat - piece.loopStartBeat;
-  for (let index = 1; index < structural.length; index++) {
-    const prev = structural[index - 1]!;
-    maxGap = Math.max(maxGap, structural[index]!.beat - (prev.beat + prev.dur));
-  }
-  const last = structural[structural.length - 1]!;
-  maxGap = Math.max(maxGap, piece.beats - (last.beat + last.dur));
-  if (maxGap > 8) {
-    anomalies.push({ kind: 'melody-silence', detail: `最大${maxGap.toFixed(1)}拍の旋律不在` });
-  }
+    // 2小節（8拍）を超える完全な旋律不在は、意図した「間」を超えた欠落として扱う。
+    // 意図的な無旋律区間(groove/sustain/pulse/leadミュート)は除外する。
+    let maxGap = 0;
+    if (activeLeadSections.length === sections.length) {
+      maxGap = structural[0]!.beat - piece.loopStartBeat;
+      for (let index = 1; index < structural.length; index++) {
+        const prev = structural[index - 1]!;
+        maxGap = Math.max(maxGap, structural[index]!.beat - (prev.beat + prev.dur));
+      }
+      const last = structural[structural.length - 1]!;
+      maxGap = Math.max(maxGap, piece.beats - (last.beat + last.dur));
+    } else {
+      for (const section of activeLeadSections) {
+        const start = piece.loopStartBeat + section.startBar * 4;
+        const end = start + section.bars * 4;
+        const inSection = structural.filter((note) => note.beat >= start && note.beat < end);
+        if (inSection.length === 0) {
+          maxGap = Math.max(maxGap, end - start);
+          continue;
+        }
+        maxGap = Math.max(maxGap, inSection[0]!.beat - start);
+        for (let index = 1; index < inSection.length; index++) {
+          const prev = inSection[index - 1]!;
+          maxGap = Math.max(maxGap, inSection[index]!.beat - (prev.beat + prev.dur));
+        }
+        const last = inSection[inSection.length - 1]!;
+        maxGap = Math.max(maxGap, end - (last.beat + last.dur));
+      }
+    }
+    if (maxGap > 8) {
+      anomalies.push({ kind: 'melody-silence', detail: `最大${maxGap.toFixed(1)}拍の旋律不在` });
+    }
 
-  const pcs = new Set(structural.map((note) => note.midi % 12));
-  if (pcs.size <= 3) {
-    anomalies.push({ kind: 'melody-degenerate-pcs', detail: `使用ピッチクラス数=${pcs.size}` });
-  }
+    const pcs = new Set(structural.map((note) => note.midi % 12));
+    if (pcs.size <= 3) {
+      anomalies.push({ kind: 'melody-degenerate-pcs', detail: `使用ピッチクラス数=${pcs.size}` });
+    }
 
-  // 同一内容の小節が5小節以上連続するコピペ退化
-  const barKey = (bar: number): string => structural
-    .filter((note) => (
-      note.beat >= piece.loopStartBeat + bar * 4 && note.beat < piece.loopStartBeat + (bar + 1) * 4
-    ))
-    .map((note) => `${(note.beat - piece.loopStartBeat) % 4}:${note.dur}:${note.midi % 12}`)
-    .join(',');
-  let run = 1;
-  for (let bar = 1; bar < piece.bars; bar++) {
-    run = barKey(bar) !== '' && barKey(bar) === barKey(bar - 1) ? run + 1 : 1;
-    if (run >= 5) {
-      anomalies.push({ kind: 'melody-copy-run', detail: `同一小節が${run}連続（bar ${bar - run + 2}〜）` });
-      break;
+    // 同一内容の小節が5小節以上連続するコピペ退化
+    const barKey = (bar: number): string => structural
+      .filter((note) => (
+        note.beat >= piece.loopStartBeat + bar * 4 && note.beat < piece.loopStartBeat + (bar + 1) * 4
+      ))
+      .map((note) => `${(note.beat - piece.loopStartBeat) % 4}:${note.dur}:${note.midi % 12}`)
+      .join(',');
+    let run = 1;
+    for (let bar = 1; bar < piece.bars; bar++) {
+      run = barKey(bar) !== '' && barKey(bar) === barKey(bar - 1) ? run + 1 : 1;
+      if (run >= 5) {
+        anomalies.push({ kind: 'melody-copy-run', detail: `同一小節が${run}連続（bar ${bar - run + 2}〜）` });
+        break;
+      }
     }
   }
 
-  if (piece.bass.length === 0) anomalies.push({ kind: 'bass-empty', detail: 'ベースが完全に無い' });
+  const allBassMuted = sections.every((section) => section.mute?.includes('bass') ?? false);
+  const allDrumsMuted = sections.every((section) => section.mute?.includes('drums') ?? false);
+  if (piece.bass.length === 0 && !allBassMuted) anomalies.push({ kind: 'bass-empty', detail: 'ベースが完全に無い' });
   // 打楽器のない様式(StyleDef.percussion.kind='none')は空が正。それ以外で空なら生成の欠落。
-  if (piece.drums.length === 0 && styleForId(piece.styleId)?.percussion.kind !== 'none') {
+  if (piece.drums.length === 0 && !allDrumsMuted && styleForId(piece.styleId)?.percussion.kind !== 'none') {
     anomalies.push({ kind: 'drums-empty', detail: 'ドラムが完全に無い' });
   }
 

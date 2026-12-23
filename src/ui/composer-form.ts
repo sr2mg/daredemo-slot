@@ -27,6 +27,9 @@ import { normalizeComposeOptions } from '../core/music/options.js';
 import type { CompositionStrategy } from '../core/music/composition-strategy.js';
 import {
   JAPANESE_SCALE_LABELS,
+  SYNTH_DRUM_KIT_IDS,
+  SYNTH_DRUM_MODES,
+  SYNTH_PATCH_IDS,
   TUPLET_OVERLAY_LABELS,
 } from '../core/music/types.js';
 import type {
@@ -41,6 +44,10 @@ import type {
   PcmVoiceOverride,
   SongFormRef,
   SongFormSpec,
+  SynthDrumKitId,
+  SynthDrumMode,
+  SynthPatchId,
+  SynthVoiceOverride,
   TensionPolicy,
   Tonality,
   TupletOverlayChoice,
@@ -57,6 +64,7 @@ export const newSongId = (): string => `s${Date.now().toString(36)}${newSeed().t
 export const VOICE_PARTS: readonly { part: keyof VoiceOverride; label: string }[] = [
   { part: 'lead', label: 'リード' },
   { part: 'backing', label: 'バッキング' },
+  { part: 'stab', label: 'スタブ' },
   { part: 'bass', label: 'ベース' },
   { part: 'counter', label: '副旋律' },
   { part: 'ostinato', label: '分散和音' },
@@ -102,7 +110,8 @@ export function formSummary(form: SongFormRef): string {
   const presetId = formPresetIdOf(form);
   if (presetId) return FORM_PRESET_LABELS[presetId];
   const spec = resolveForm(form);
-  return `カスタム${totalBars(spec)}小節(${spec.sections.length}区間${spec.ending === 'loop' ? '' : '・終止'})`;
+  const endingLabel = spec.ending === 'loop' ? '' : spec.ending === 'fade' ? '・アウトロ' : '・終止';
+  return `カスタム${totalBars(spec)}小節(${spec.sections.length}区間${endingLabel})`;
 }
 
 /** 保存曲の一覧表示用サマリ（例: BB風8小節 / 4-5-6 進行 / キーC / BPM170） */
@@ -168,6 +177,7 @@ export interface ComposerForm {
   soundChip: SoundBackendId;
   voices: VoiceOverride;
   opllUserPatch: OpllUserPatchId;
+  synthVoices: SynthVoiceOverride;
   nes: NesVoiceOptions;
   choice: number[];
   autoVary: boolean;
@@ -197,7 +207,12 @@ export function loadComposerForm(): ComposerForm {
     : raw.form !== null && typeof raw.form === 'object'
       ? raw.form as SongFormSpec
       : presetForBars(typeof raw.bars === 'number' ? raw.bars : 4);
-  const minSectionBars = (ref: SongFormRef): number => Math.min(...resolveForm(ref).sections.map((s) => s.bars));
+  const minSectionBars = (ref: SongFormRef): number => {
+    const sections = resolveForm(ref).sections;
+    const shared = sections.filter((s) => s.progressionId === undefined);
+    const target = shared.length > 0 ? shared : sections;
+    return Math.min(...target.map((s) => s.bars));
+  };
   const progressionsFor = (ref: SongFormRef) => progressionsForTonality(tonality)
     .filter((p) => p.slots.length <= minSectionBars(ref));
   const pickProgression = (ref: SongFormRef) => {
@@ -217,9 +232,31 @@ export function loadComposerForm(): ComposerForm {
   const progId = initialProgression.id;
   const voices: VoiceOverride = {};
   if (raw.voices !== null && typeof raw.voices === 'object') {
-    for (const part of ['lead', 'backing', 'bass', 'counter', 'ostinato'] as const) {
+    for (const part of ['lead', 'backing', 'stab', 'bass', 'counter', 'ostinato'] as const) {
       const v = (raw.voices as Record<string, unknown>)[part];
       if (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 15) voices[part] = v;
+    }
+  }
+  const synthVoices: SynthVoiceOverride = {};
+  if (raw.synthVoices !== null && typeof raw.synthVoices === 'object' && !Array.isArray(raw.synthVoices)) {
+    const sv = raw.synthVoices as Record<string, unknown>;
+    const isPatch = (v: unknown): v is SynthPatchId => typeof v === 'string' && (SYNTH_PATCH_IDS as readonly string[]).includes(v);
+    for (const part of ['lead', 'duet', 'counter', 'ostinato', 'backing', 'stab', 'bass'] as const) {
+      if (isPatch(sv[part])) synthVoices[part] = sv[part] as SynthPatchId;
+    }
+    if (sv.leadColorVoices !== null && typeof sv.leadColorVoices === 'object' && !Array.isArray(sv.leadColorVoices)) {
+      const colors: NonNullable<SynthVoiceOverride['leadColorVoices']> = {};
+      for (const slot of [0, 1, 2] as const) {
+        const val = (sv.leadColorVoices as Record<string, unknown>)[String(slot)];
+        if (isPatch(val)) colors[slot] = val;
+      }
+      if (Object.keys(colors).length > 0) synthVoices.leadColorVoices = colors;
+    }
+    if (typeof sv.drumKit === 'string' && (SYNTH_DRUM_KIT_IDS as readonly string[]).includes(sv.drumKit)) {
+      synthVoices.drumKit = sv.drumKit as SynthDrumKitId;
+    }
+    if (typeof sv.drumMode === 'string' && (SYNTH_DRUM_MODES as readonly string[]).includes(sv.drumMode)) {
+      synthVoices.drumMode = sv.drumMode as SynthDrumMode;
     }
   }
   return {
@@ -247,13 +284,14 @@ export function loadComposerForm(): ComposerForm {
     bassLine: raw.bassLine === 'off' || raw.bassLine === 'on' ? raw.bassLine : 'auto',
     keyRoot: KEYS.some((k) => k.root === raw.keyRoot) ? (raw.keyRoot as number) : 0,
     bpm: typeof raw.bpm === 'number' && raw.bpm >= 80 && raw.bpm <= 220 ? raw.bpm : 170,
-    soundChip: raw.soundChip === 'nes2a03' || raw.soundChip === 'pcm'
+    soundChip: raw.soundChip === 'nes2a03' || raw.soundChip === 'pcm' || raw.soundChip === 'synth'
       ? raw.soundChip as SoundBackendId
       : 'opll',
     voices,
     opllUserPatch: ['brightLead', 'metalBell', 'punchBass'].includes(String(raw.opllUserPatch))
       ? raw.opllUserPatch as OpllUserPatchId
       : 'brightLead',
+    synthVoices,
     nes: {
       pulse1Duty: [0, 1, 2, 3].includes((raw.nes as NesVoiceOptions | undefined)?.pulse1Duty ?? -1)
         ? ((raw.nes as NesVoiceOptions).pulse1Duty as 0 | 1 | 2 | 3)
@@ -294,7 +332,10 @@ export function loadComposerForm(): ComposerForm {
 
 /** フォームの調性と区間の最短小節数で使える進行(スロット数が区間に収まるもの)。 */
 export function progressionChoicesFor(form: Pick<ComposerForm, 'form' | 'tonality'>): ProgressionDef[] {
-  const minSectionBars = Math.min(...resolveForm(form.form).sections.map((section) => section.bars));
+  const sections = resolveForm(form.form).sections;
+  const shared = sections.filter((section) => section.progressionId === undefined);
+  const target = shared.length > 0 ? shared : sections;
+  const minSectionBars = Math.min(...target.map((section) => section.bars));
   return progressionsForTonality(form.tonality).filter((p) => p.slots.length <= minSectionBars);
 }
 
@@ -342,6 +383,7 @@ export function optionsOfForm(
     voices: form.voices,
     opllUserPatch: form.opllUserPatch,
     pcmVoices,
+    synthVoices: form.synthVoices,
     nes: form.nes,
     compositionStrategy: overrides.compositionStrategy,
     // 別のシード・曲型の案には、この曲の区間シードと局所修正を持ち込まない。
@@ -379,6 +421,12 @@ export function formFromOptions(options: ComposeOptions): ComposerForm {
     soundChip: options.soundChip ?? 'opll',
     voices: { ...(options.voices ?? {}) },
     opllUserPatch: options.opllUserPatch ?? 'brightLead',
+    synthVoices: options.synthVoices
+      ? {
+        ...options.synthVoices,
+        ...(options.synthVoices.leadColorVoices ? { leadColorVoices: { ...options.synthVoices.leadColorVoices } } : {}),
+      }
+      : {},
     nes: { pulse1Duty: options.nes?.pulse1Duty ?? 1, pulse2Duty: options.nes?.pulse2Duty ?? 2 },
     choice: options.choice
       ? [...options.choice]

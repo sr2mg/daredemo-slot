@@ -12,6 +12,9 @@ import { NES_DUTIES } from '../../audio/nes-apu.js';
 import { defaultVoicesFor, OPLL_USER_PATCHES } from '../../audio/opll-arrange.js';
 import { OPLL_VOICES } from '../../audio/opll-core.js';
 import { PCM_PART_LABELS } from '../../audio/pcm-arrange.js';
+import { timbreFor } from '../../audio/style-timbre.js';
+import { SYNTH_DRUM_KIT_LABELS, SYNTH_DRUM_MODE_LABELS } from '../../audio/synth-drums.js';
+import { SYNTH_PATCH_LABELS } from '../../audio/va-synth.js';
 import {
   BASS_LINE_POLICY_LABELS, DEVICE_IDS, DEVICE_LABELS, DUET_POLICY_LABELS, GLIDE_POLICY_LABELS,
 } from '../../core/music/devices.js';
@@ -25,11 +28,12 @@ import { idiomFor, MELODIC_LANGUAGES } from '../../core/music/melodic-idiom.js';
 import { TENSION_POLICY_LABELS } from '../../core/music/tension.js';
 import { KEYS, PROGRESSIONS, STYLES, progressionForTonality } from '../../core/music/theory.js';
 import {
-  ARRANGEMENT_ARC_LABELS, COUNTER_ROLE_LABELS, JAPANESE_SCALE_LABELS, ORNAMENT_LABELS, PHRASE_FUNCTION_LABELS,
-  TEXTURE_STRATEGY_LABELS, TUPLET_OVERLAY_LABELS,
+  ARRANGEMENT_ARC_LABELS, COUNTER_ROLE_LABELS, JAPANESE_SCALE_LABELS, ORNAMENT_LABELS, PCM_PARTS, PHRASE_FUNCTION_LABELS,
+  SYNTH_DRUM_KIT_IDS, SYNTH_DRUM_MODES, SYNTH_PATCH_IDS, TEXTURE_STRATEGY_LABELS, TUPLET_OVERLAY_LABELS,
 } from '../../core/music/types.js';
 import type {
-  FormPresetId, JapaneseScaleChoice, MelodicLanguage, SectionBars, SectionEnergy, SectionRole, Tonality,
+  FormPresetId, JapaneseScaleChoice, MelodicLanguage, PcmPart, SectionBars, SectionEnergy, SectionRole,
+  SynthDrumKitId, SynthDrumMode, SynthPatchId, Tonality,
 } from '../../core/music/types.js';
 import type { GrooveFeel } from '../../core/music/groove.js';
 import type { SoundBackendId } from '../../core/music/sound-capabilities.js';
@@ -154,9 +158,10 @@ function SectionInspector({ composer }: { composer: Composer }) {
             </SettingField>
             <SettingField label="キー" hint="区間ごとの転調。曲のキーと同じなら「曲のキー」">
               <select
-                value={section.keyRoot ?? ''}
+                value={section.keyRoot ?? (section.keyOffset ? ((form.keyRoot + section.keyOffset) % 12 + 12) % 12 : '')}
                 onChange={(e) => composer.updateSection(index, {
                   keyRoot: e.target.value === '' ? undefined : Number(e.target.value),
+                  keyOffset: undefined,
                 })}
                 data-testid="ws-section-key"
               >
@@ -175,6 +180,28 @@ function SectionInspector({ composer }: { composer: Composer }) {
               </select>
             </SettingField>
           </div>
+          <SettingField label="区間パート消音" hint="チェックした声部をこの区間だけ無音にする">
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem 0.8rem' }}>
+              {PCM_PARTS.map((part: PcmPart) => {
+                const muted = section.mute?.includes(part) ?? false;
+                return (
+                  <label key={part} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', fontSize: '0.85em' }}>
+                    <input
+                      type="checkbox"
+                      checked={muted}
+                      data-testid={`ws-section-mute-${part}`}
+                      onChange={() => {
+                        const current = section.mute ?? [];
+                        const next = muted ? current.filter((item) => item !== part) : [...current, part];
+                        composer.updateSection(index, { mute: next.length > 0 ? next : undefined });
+                      }}
+                    />
+                    {PCM_PART_LABELS[part]}
+                  </label>
+                );
+              })}
+            </div>
+          </SettingField>
           {issues.map((issue, i) => (
             <p key={i} className={issue.level === 'error' ? 'badge-ng' : 'panel-note'}>{issue.message}</p>
           ))}
@@ -251,7 +278,7 @@ function TimbreGroup({ composer, soundfont }: { composer: Composer; soundfont: S
               }}
               data-testid={`st-voice-${part}`}
             >
-              <option value={-1}>スタイル既定（{voiceLabel(defaultVoicesFor(form.styleId)[part])}）</option>
+              <option value={-1}>スタイル既定（{voiceLabel(defaultVoicesFor(form.styleId)[part] ?? defaultVoicesFor(form.styleId).backing)}）</option>
               <option value={0}>ユーザー音色（曲ごとに1種）</option>
               {OPLL_VOICES.map((voice) => <option key={voice.id} value={voice.id}>{voice.label}</option>)}
             </select>
@@ -292,6 +319,123 @@ function TimbreGroup({ composer, soundfont }: { composer: Composer; soundfont: S
           1チャンネル1音、整数タイマー音程、15段階音量です。
         </p>
       </>
+    );
+  }
+  if (form.soundChip === 'synth') {
+    const drumMode = form.synthVoices.drumMode ?? 'synth';
+    const needsSf2 = drumMode === 'hybrid' || drumMode === 'sample';
+    const styleSynth = timbreFor(form.styleId).synth;
+    const defaultPatchOf = (part: 'lead' | 'bass' | 'backing' | 'stab' | 'ostinato' | 'counter'): SynthPatchId => (
+      part === 'lead' ? styleSynth.leadPalette[0]! : styleSynth[part]
+    );
+    const patchParts: readonly { part: 'lead' | 'bass' | 'backing' | 'stab' | 'ostinato' | 'counter'; label: string }[] = [
+      { part: 'lead', label: '主旋律' },
+      { part: 'bass', label: 'ベース' },
+      { part: 'backing', label: '伴奏パッド' },
+      { part: 'stab', label: 'コードスタブ' },
+      { part: 'ostinato', label: '分散和音' },
+      { part: 'counter', label: '副旋律' },
+    ];
+    return (
+      <div data-testid="st-synth-voices">
+        <div className="setting-grid">
+          <SettingField label="ドラム方式" hint="ハイブリッドは内蔵キック/スネアの芯と、SF2 のハット/ブレイク層を重ねます">
+            <select
+              value={drumMode}
+              onChange={(e) => {
+                const mode = e.target.value as SynthDrumMode;
+                const next = { ...form.synthVoices };
+                if (mode === 'synth') delete next.drumMode;
+                else next.drumMode = mode;
+                patch({ synthVoices: next });
+              }}
+              data-testid="st-synth-drum-mode"
+            >
+              {SYNTH_DRUM_MODES.map((mode) => (
+                <option key={mode} value={mode}>{SYNTH_DRUM_MODE_LABELS[mode]}</option>
+              ))}
+            </select>
+          </SettingField>
+          <SettingField label="内蔵ドラム">
+            <select
+              value={form.synthVoices.drumKit ?? 'auto'}
+              onChange={(e) => {
+                const next = { ...form.synthVoices };
+                if (e.target.value === 'auto') delete next.drumKit;
+                else next.drumKit = e.target.value as SynthDrumKitId;
+                patch({ synthVoices: next });
+              }}
+              data-testid="st-synth-drum-kit"
+            >
+              <option value="auto">スタイル既定（{SYNTH_DRUM_KIT_LABELS[styleSynth.drumKit]}）</option>
+              {SYNTH_DRUM_KIT_IDS.map((kit) => (
+                <option key={kit} value={kit}>{SYNTH_DRUM_KIT_LABELS[kit]}</option>
+              ))}
+            </select>
+          </SettingField>
+        </div>
+        {needsSf2 && (
+          <div>
+            <div className="setting-grid">
+              <SettingField label="トップ用 SoundFont">
+                <select
+                  value={soundfont.fontSource}
+                  onChange={(e) => soundfont.selectSource(e.target.value as SoundFontSource)}
+                  data-testid="studio-font-source"
+                >
+                  {SOURCE_OPTIONS.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
+                </select>
+              </SettingField>
+              <label className="setting-field">
+                <span className="setting-field-label">SF2 ファイルを選ぶ</span>
+                <input type="file" accept=".sf2" onChange={(e) => void soundfont.pickFile(e)} />
+              </label>
+              <label className="setting-field" title="kick/snare/ghost/hat/open/tom/cymbal 等を含むファイル名からスロットを自動判定します（選択中は SF2 より優先）">
+                <span className="setting-field-label">WAV ワンショットを選ぶ（複数可）</span>
+                <input type="file" accept=".wav,audio/wav" multiple onChange={(e) => void soundfont.pickWavDrums(e)} />
+              </label>
+            </div>
+            {(soundfont.wavDrumStatus || soundfont.wavDrums) && (
+              <p className="panel-note">
+                {soundfont.wavDrumStatus}{' '}
+                {soundfont.wavDrums && (
+                  <button type="button" className="ws-quiet-btn" onClick={soundfont.clearWavDrums}>
+                    WAV 解除
+                  </button>
+                )}
+              </p>
+            )}
+            <p className="panel-note">
+              {soundfont.fontStatus}
+              {soundfont.fontReady ? '' : ' — SF2 読み込み完了まで内蔵シンセドラムで鳴ります'}
+            </p>
+          </div>
+        )}
+        <div className="setting-grid">
+          {patchParts.map(({ part, label }) => (
+            <SettingField key={part} label={label}>
+              <select
+                value={form.synthVoices[part] ?? 'auto'}
+                onChange={(e) => {
+                  const next = { ...form.synthVoices };
+                  if (e.target.value === 'auto') delete next[part];
+                  else next[part] = e.target.value as SynthPatchId;
+                  patch({ synthVoices: next });
+                }}
+                data-testid={`st-synth-voice-${part}`}
+              >
+                <option value="auto">スタイル既定（{SYNTH_PATCH_LABELS[defaultPatchOf(part)]}）</option>
+                {SYNTH_PATCH_IDS.map((id) => (
+                  <option key={id} value={id}>{SYNTH_PATCH_LABELS[id]}</option>
+                ))}
+              </select>
+            </SettingField>
+          ))}
+        </div>
+        <p className="panel-note">
+          SF2 不要のステレオ VA/FM 音源です。dnb はモノラル Sine サブ＋ステレオ Reese＋高速サイドチェインで動作し、ハイブリッド/サンプル選択時のみ SF2 を遅延ロードします（不在環境では内蔵ドラムへ自動フォールバック）。
+        </p>
+      </div>
     );
   }
   return (
@@ -381,6 +525,7 @@ function SongInspector({ composer, soundfont }: { composer: Composer; soundfont:
               <option value="opll">OPLL（YM2413・FM音源）</option>
               <option value="nes2a03">ファミコン 2A03（標準5ch制約）</option>
               <option value="pcm">PCM（SoundFont・制約最小）</option>
+              <option value="synth">モダンシンセ（内蔵VA/FM・Liquid対応）</option>
             </select>
           </SettingField>
           <SettingField label="調性" hint="コード進行と基礎音階の調性。旋律語法とは独立です">

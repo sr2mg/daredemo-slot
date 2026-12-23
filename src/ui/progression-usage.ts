@@ -21,4 +21,7 @@ export const PROGRESSION_USAGE: Record<string, string> = {
   'aeolian-ladder': '歌もの短調Aメロ向き（8小節・導音で戻る）',
   'neapolitan-drift': '待機画面・夜景向き（8小節・属七なしで浮遊）',
   'mixture-rise': 'ブリッジ・決め台詞向き（♭VI→♭VII→I）',
+  'march-period': 'マーチ・祝祭BIG向き（V/V→V の半終止）',
+  'deep-house-loop': 'ディープハウス・深夜フロア向き（8小節循環）',
+  'house-vamp': 'ミニマルハウス・導入/展開ループ向き（2コード）',
 };

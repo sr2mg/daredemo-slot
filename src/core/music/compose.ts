@@ -96,6 +96,7 @@ import { generateMelody } from './melody-voice.js';
 import { generateCounterMelody } from './counter-voice.js';
 import { generateBass } from './bass-voice.js';
 import { generateOstinato } from './ostinato-voice.js';
+import { generateStab } from './stab-voice.js';
 import { generateDrums } from './drum-voice.js';
 
 function withMelodyEdits(notes: readonly NoteEvent[], edits: readonly MelodyEdit[] = []): NoteEvent[] {
@@ -336,6 +337,7 @@ export function compose(opts: ComposeInput): Piece {
   const counterMelody = generateCounterMelody(ctx, melody);
   const bass = generateBass(ctx);
   const ostinato = generateOstinato(ctx);
+  const stab = generateStab(ctx);
   const drums = generateDrums(ctx);
 
   // --- SongPlanで本編より先に決めた、初回だけのイントロ（16/40小節フォーム） ---
@@ -357,6 +359,7 @@ export function compose(opts: ComposeInput): Piece {
     for (const event of melody) event.beat += loopStartBeat;
     for (const event of counterMelody) event.beat += loopStartBeat;
     for (const event of ostinato) event.beat += loopStartBeat;
+    for (const event of stab) event.beat += loopStartBeat;
     for (const event of bass) event.beat += loopStartBeat;
     for (const event of drums) event.beat += loopStartBeat;
   }
@@ -447,6 +450,7 @@ export function compose(opts: ComposeInput): Piece {
     melody: finalMelody,
     counterMelody,
     ostinato,
+    stab,
     duet,
     bass: [...introBass, ...bass],
     drums: applyDrumArticulation(

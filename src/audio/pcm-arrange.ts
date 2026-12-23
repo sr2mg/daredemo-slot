@@ -14,7 +14,8 @@
 
 import { arrangementSectionFor } from '../core/music/arrangement.js';
 import { gridAtBeat } from '../core/music/form.js';
-import { pulseBeats } from '../core/music/grid.js';
+import { BAR_BEATS, effectiveGroove, pulseBeats, stepBeat } from '../core/music/grid.js';
+import { grooveBeat } from '../core/music/groove.js';
 import { beatToSeconds, bpmAt, secondsToBeat, tempoMapOf } from '../core/music/tempo.js';
 import type {
   LeadColorSlot,
@@ -25,7 +26,9 @@ import type {
 } from '../core/music/types.js';
 import { applyDrumBusFx } from './bus-fx.js';
 import type { DrumBusFx } from './bus-fx.js';
-import { duckWet, onePoleLowpass, pingPongDelay, stereoChorus, stereoReverb } from './effects.js';
+import {
+  buildKickDuckGain, duckWet, onePoleHighpass, onePoleLowpass, pingPongDelay, resonantLowpass, stereoChorus, stereoReverb,
+} from './effects.js';
 import type { PcmBgmDef } from './pcm-types.js';
 import { renderSf2Stems } from './sf2.js';
 import type { Sf2FontStack, Sf2Note } from './sf2.js';
@@ -54,6 +57,7 @@ export const PCM_PART_LABELS: Record<PcmPart, string> = {
   counter: '副旋律',
   ostinato: '分散和音',
   backing: '伴奏',
+  stab: 'コードスタブ',
   bass: 'ベース',
   drums: 'ドラム',
 };
@@ -90,6 +94,7 @@ const PART_GAINS: Record<PcmPart, number> = {
   counter: 0.65,
   ostinato: 0.6,
   backing: 0.5,
+  stab: 0.55,
   bass: 0.9,
   drums: 0.9,
 };
@@ -99,9 +104,12 @@ export function arrangeSf2Parts(
   piece: Piece,
   overrides: PcmVoiceOverride = {},
 ): Record<PcmPart, Sf2Note[]> {
-  const programs = timbreFor(piece.styleId).pcm;
+  const timbre = timbreFor(piece.styleId);
+  const programs = timbre.pcm;
+  const pcmMix = timbre.pcmMix;
+  const gainFor = (part: PcmPart): number => pcmMix?.partGains?.[part] ?? PART_GAINS[part];
   const refFor = (part: Exclude<PcmPart, 'drums' | 'duet' | 'lead'>): PcmPresetRef =>
-    overrides[part] ?? { bank: 0, program: programs[part] };
+    overrides[part] ?? { bank: 0, program: part === 'stab' ? (programs.stab ?? 4) : programs[part] };
   const drumRef = overrides.drums ?? { bank: 128, program: programs.drumKit ?? 0 };
   const tempo = tempoMapOf(piece);
   const toSec = (beat: number): number => beatToSeconds(tempo, beat);
@@ -141,13 +149,17 @@ export function arrangeSf2Parts(
     velocity,
     startSec: toSec(beat),
     durSec: Math.max(0.05, (toSec(beat + dur) - toSec(beat)) * 0.97),
-    gain: PART_GAINS.backing,
+    gain: gainFor('backing'),
   });
   const backingNotes: Sf2Note[] = [];
   // sustain テクスチャ: 同じボイシングが続く間は再打鍵せず、直前の和音の音を延ばす。
   let sustained: { startBeat: number; endBeat: number; midis: string; notes: Sf2Note[] } | null = null;
   for (const chord of piece.chords) {
     const section = arrangementSectionFor(piece, chord.beat);
+    if (chord.beat >= piece.loopStartBeat && section.mutedLayers.includes('backing')) {
+      sustained = null;
+      continue;
+    }
     const rhythm = chord.beat >= piece.loopStartBeat ? section.backingRhythm : 'normal';
     if (rhythm === 'beat') {
       // 伴奏型 chords: 和音内の各拍頭でブロックコードを打ち、次の拍頭(和音末尾)まで鳴らす。
@@ -160,6 +172,26 @@ export function arrangeSf2Parts(
         const end = pulses[index + 1] ?? chord.beat + chord.dur;
         for (const midi of chord.midis) backingNotes.push(backingNoteAt(midi, pulse, end - pulse, 76));
       });
+      sustained = null;
+      continue;
+    }
+    if (rhythm === 'offbeat') {
+      // 伴奏型 offbeat: 各拍の裏(4x2 では 8 分裏、4x3 では 3 連の 3 つ目=2/3)で短くブロックコードを切る。
+      const grid = gridAtBeat(piece.songPlan.form, piece.loopStartBeat, chord.beat);
+      const feel = effectiveGroove(piece.grooveFeel, grid.grouping);
+      const barStart = Math.floor(chord.beat / 4) * 4;
+      const chordOffset = chord.beat - barStart;
+      const offbeat = stepBeat(grid, Math.ceil(grid.subdivision / 2));
+      const pulseSpan = BAR_BEATS / grid.pulses;
+      const pulses = pulseBeats(grid)
+        .filter((pulse) => pulse >= chordOffset - 1e-6 && pulse + offbeat < chordOffset + chord.dur - 0.001);
+      const velocity = section.backingDensity === 'sparse' ? 62 : 76;
+      for (const pulse of pulses) {
+        const onset = grooveBeat(barStart + pulse + offbeat, feel);
+        const nextPulse = barStart + pulse + pulseSpan;
+        const dur = Math.min(0.28, Math.max(0.12, (nextPulse - onset) * 0.65));
+        for (const midi of chord.midis) backingNotes.push(backingNoteAt(midi, onset, dur, velocity));
+      }
       sustained = null;
       continue;
     }
@@ -187,8 +219,13 @@ export function arrangeSf2Parts(
   const drumNotes: Sf2Note[] = [];
   for (const drum of piece.drums) {
     const open = drum.inst === 'hat' && drum.open === true;
-    const mapped = open ? DRUM_KEYS['hatOpen']! : DRUM_KEYS[drum.inst];
-    if (!mapped) continue;
+    const slot = open ? 'hatOpen' : drum.inst;
+    const base = DRUM_KEYS[slot];
+    if (!base) continue;
+    const overrideKey = pcmMix?.drumKeys?.[slot as 'kick' | 'snare' | 'hat' | 'hatOpen' | 'tom' | 'cymbal'];
+    const mapped = overrideKey
+      ? { key: overrideKey.key, velocity: overrideKey.velocity ?? base.velocity }
+      : base;
     drumNotes.push({
       program: drumRef.program,
       bank: drumRef.bank,
@@ -198,19 +235,20 @@ export function arrangeSf2Parts(
       startSec: toSec(drum.beat),
       // オープンは鳴り残す(次のハットのexclusiveClassチョーク(sf2.ts)が裁ち落とす)。
       durSec: open ? 0.7 : 0.2,
-      gain: PART_GAINS.drums,
+      gain: gainFor('drums'),
     });
   }
   return {
-    lead: piece.melody.map((event) => noteFor(event, leadRefAt(event.beat), PART_GAINS.lead)),
+    lead: piece.melody.map((event) => noteFor(event, leadRefAt(event.beat), gainFor('lead'))),
     // ハモリはその区間のリードと同じ音色(「連れ」は同種の音、という様式仮説)。
     duet: piece.duet.map((event) => noteFor(
-      event, overrides.duet ?? leadRefAt(event.beat), PART_GAINS.duet,
+      event, overrides.duet ?? leadRefAt(event.beat), gainFor('duet'),
     )),
-    counter: partFor(piece.counterMelody, refFor('counter'), PART_GAINS.counter),
-    ostinato: partFor(piece.ostinato, refFor('ostinato'), PART_GAINS.ostinato),
+    counter: partFor(piece.counterMelody, refFor('counter'), gainFor('counter')),
+    ostinato: partFor(piece.ostinato, refFor('ostinato'), gainFor('ostinato')),
     backing: backingNotes,
-    bass: partFor(piece.bass, refFor('bass'), PART_GAINS.bass),
+    stab: partFor(piece.stab, refFor('stab'), gainFor('stab')),
+    bass: partFor(piece.bass, refFor('bass'), gainFor('bass')),
     drums: drumNotes,
   };
 }
@@ -273,6 +311,7 @@ export async function renderSf2Bgm(
   const toSec = (beat: number): number => beatToSeconds(tempo, beat);
   const toBeat = (sec: number): number => secondsToBeat(tempo, sec);
   const room = roomFor(piece.styleId);
+  const pcmMix = timbreFor(piece.styleId).pcmMix;
   const loopEndSec = toSec(piece.beats);
   const loopStartSec = toSec(piece.loopStartBeat);
   const tailSec = Math.min(3, room.rt60Sec + AUDIO_STAGE_DELAY_BEATS * spb * 2);
@@ -288,6 +327,39 @@ export async function renderSf2Bgm(
   const chorusBus = new Float32Array(length);
   const delayBus = new Float32Array(length);
   const echoGate = echoGateFor(piece, length, SF2_SAMPLE_RATE);
+  const duckGain = (pcmMix?.kickDuckAmount ?? 0) > 0 && !isMuted(mix, 'drums')
+    ? buildKickDuckGain(
+      piece.drums.filter((drum) => drum.inst === 'kick').map((drum) => toSec(drum.beat)),
+      length,
+      SF2_SAMPLE_RATE,
+      spb,
+      pcmMix!.kickDuckAmount!,
+    )
+    : null;
+  // 区間エネルギー連動カットオフ(128サンプルブロック、0.35s 1次平滑)。
+  let lpBlocks: Float32Array | null = null;
+  if (pcmMix?.lowpassHz !== undefined) {
+    const baseHz = pcmMix.lowpassHz;
+    const factors = [0.65, 0.80, 1.00, 1.22, 1.45] as const;
+    const blockCount = Math.ceil(length / 128);
+    lpBlocks = new Float32Array(blockCount);
+    const blockAlpha = 1 - Math.exp(-128 / (0.35 * SF2_SAMPLE_RATE));
+    const energyAtBeat = (beat: number): number => {
+      if (beat < piece.loopStartBeat) return piece.songPlan.form.sections[0]?.energy ?? 1;
+      const bar = Math.floor((beat - piece.loopStartBeat) / 4);
+      const section = piece.songPlan.form.sections.find(
+        (candidate) => bar >= candidate.startBar && bar < candidate.startBar + candidate.bars,
+      );
+      return section?.energy ?? 3;
+    };
+    let cutoffState = baseHz * factors[Math.max(0, Math.min(4, energyAtBeat(0) - 1))]!;
+    for (let block = 0; block < blockCount; block++) {
+      const beat = Math.min(piece.beats - 0.001, Math.max(0, toBeat((block * 128) / SF2_SAMPLE_RATE)));
+      const target = baseHz * factors[Math.max(0, Math.min(4, energyAtBeat(beat) - 1))]!;
+      cutoffState += (target - cutoffState) * blockAlpha;
+      lpBlocks[block] = cutoffState;
+    }
+  }
 
   const parts = arrangeSf2Parts(piece, overrides);
   // タップ幅はその音の小節の格子から(区間ごとに割り方が違う曲型)。
@@ -326,10 +398,24 @@ export async function renderSf2Bgm(
       const busFx = drumBusFxFor(piece.styleId);
       if (busFx) applyDrumBusFx(stems.main, SF2_SAMPLE_RATE, spb, busFx);
     }
+    const hpHz = pcmMix?.highpassHz?.[part];
+    if (hpHz !== undefined) onePoleHighpass(stems.main, SF2_SAMPLE_RATE, hpHz);
+    if (duckGain && (part === 'backing' || part === 'stab')) {
+      for (let i = 0; i < length; i++) stems.main[i] = stems.main[i]! * duckGain[i]!;
+      if (stems.send.length > 0) {
+        for (let i = 0; i < length; i++) stems.send[i] = stems.send[i]! * duckGain[i]!;
+      }
+    }
+    if (lpBlocks && pcmMix?.lowpassHz !== undefined) {
+      const blocks = lpBlocks;
+      const q = pcmMix.lowpassQ ?? 0.707;
+      resonantLowpass(stems.main, SF2_SAMPLE_RATE, (i) => blocks[i >> 7]!, q);
+      if (stems.send.length > 0) resonantLowpass(stems.send, SF2_SAMPLE_RATE, pcmMix.lowpassHz, q);
+    }
     const [gainLeft, gainRight] = panGains(stage.pan);
     const dryGain = room.dryAt(stage.depth);
     const chorusSend = stage.width * 0.5;
-    const delaySend = ROLE_DELAY_SEND[part];
+    const delaySend = pcmMix?.delaySend?.[part] ?? ROLE_DELAY_SEND[part];
     // 深度由来の高域減衰を送り経路にだけ掛ける(直接音は明瞭なまま)。
     if (stems.send.length > 0) onePoleLowpass(stems.send, SF2_SAMPLE_RATE, room.dampHzAt(stage.depth));
     const preDelaySamples = Math.round((room.preDelayMsAt(stage.depth) / 1000) * SF2_SAMPLE_RATE);
@@ -342,7 +428,7 @@ export async function renderSf2Bgm(
         reverbBus[i + preDelaySamples] = reverbBus[i + preDelaySamples]! + stems.send[i]!;
       }
       if (chorusSend > 0) chorusBus[i] = chorusBus[i]! + sample * chorusSend;
-      if (delaySend > 0) delayBus[i] = delayBus[i]! + sample * delaySend * echoGate[i]!;
+      if (delaySend > 0) delayBus[i] = delayBus[i]! + sample * delaySend * (pcmMix?.alwaysDelay ? 1 : echoGate[i]!);
     }
     renderedParts++;
     // 空間処理(リバーブ等)を残り1割として配分する。
@@ -364,11 +450,22 @@ export async function renderSf2Bgm(
     sumLeft[i] = dryLeft[i]! + reverb.left[i]! + chorus.left[i]! + delay.left[i]!;
     sumRight[i] = dryRight[i]! + reverb.right[i]! + chorus.right[i]! + delay.right[i]!;
   }
-  for (let i = loopEndSample; i < length; i++) {
-    const wrapped = loopStartSample + (i - loopEndSample);
-    if (wrapped >= loopEndSample) break;
-    sumLeft[wrapped] = sumLeft[wrapped]! + sumLeft[i]!;
-    sumRight[wrapped] = sumRight[wrapped]! + sumRight[i]!;
+  if (piece.ending !== 'fade') {
+    for (let i = loopEndSample; i < length; i++) {
+      const wrapped = loopStartSample + (i - loopEndSample);
+      if (wrapped >= loopEndSample) break;
+      sumLeft[wrapped] = sumLeft[wrapped]! + sumLeft[i]!;
+      sumRight[wrapped] = sumRight[wrapped]! + sumRight[i]!;
+    }
+  } else {
+    const fadeStartBeat = Math.max(0, piece.beats - Math.min(8, piece.beats / 4));
+    const fadeStartSample = Math.max(0, Math.min(loopEndSample, Math.floor(toSec(fadeStartBeat) * SF2_SAMPLE_RATE)));
+    const fadeSpan = Math.max(1, loopEndSample - fadeStartSample);
+    for (let i = fadeStartSample; i < loopEndSample; i++) {
+      const gain = 0.5 * (1 + Math.cos((Math.PI * (i - fadeStartSample)) / fadeSpan));
+      sumLeft[i] = sumLeft[i]! * gain;
+      sumRight[i] = sumRight[i]! * gain;
+    }
   }
   const left = new Float32Array(loopEndSample);
   const right = new Float32Array(loopEndSample);

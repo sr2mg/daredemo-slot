@@ -46,9 +46,12 @@ const section = (
   echo: device === 'echo',
   counterDensity: device === 'counter1' ? 1 : device === 'counter2' ? 2 : 0,
   ostinatoDensity: device === 'arp1' ? 1 : device === 'arp2' ? 2 : 0,
+  stabDensity: 0,
   ostinatoPeak: null,
   ostinatoTuplet: null,
+  exitTransition: 'none',
   leadColor: 0,
+  mutedLayers: [],
 });
 
 /**
@@ -98,7 +101,7 @@ function figureIndexFor(energy: number, count: number): number {
  *   予算が無いバックエンドでは chords へ落とす。
  * - 分散和音が伴奏役の様式で保続・拍打ちが選ばれた区間は、装置として置かれた分散和音も外す
  *   (伴奏を 2 重に置かない)。装置型の様式では装置をそのまま残す。
- * - 拍打ち(chords)は backingRhythm 'beat'(各拍頭でブロックコード)。
+ * - 拍打ち(chords)は backingRhythm 'beat'(各拍頭でブロックコード)、裏打ち(offbeat)は 'offbeat'(各拍の裏で短く切る)。
  */
 function withAccompaniment(
   plan: ArrangementPlan,
@@ -110,23 +113,34 @@ function withAccompaniment(
   const candidates = accompanimentCandidates(texture);
   const arpeggioRole = hasArpeggioAccompaniment(texture);
   const independent = capabilitiesFor(songPlan?.soundChip).independentArpeggio;
+  const hasStabLayer = capabilitiesFor(songPlan?.soundChip).chordStabLayer;
   const energies = songPlan?.form.sections.map((item) => item.energy) ?? form.sections.map((item) => item.energy);
   const sections = plan.sections.map((section, index) => {
     const requested = form.sections[index]?.accompaniment
       ?? candidates[figureIndexFor(energies[index] ?? 3, candidates.length)]!;
     const figure: AccompanimentFigure = !independent && (requested === 'arpeggio8' || requested === 'arpeggio16')
       ? 'chords'
-      : requested;
+      : requested === 'padAndStab' && !hasStabLayer
+        ? 'pad'
+        : requested;
     const ostinatoDensity: ArrangementSectionPlan['ostinatoDensity'] = figure === 'arpeggio16'
       ? 2
       : figure === 'arpeggio8'
         ? 1
         : arpeggioRole ? 0 : section.ostinatoDensity;
+    const stabDensity: ArrangementSectionPlan['stabDensity'] = figure === 'padAndStab'
+      ? ((energies[index] ?? 3) >= 4 ? 2 : 1)
+      : 0;
     return {
       ...section,
       accompaniment: figure,
-      backingRhythm: figure === 'chords' ? 'beat' as const : section.backingRhythm,
+      backingRhythm: figure === 'chords'
+        ? 'beat' as const
+        : figure === 'offbeat'
+          ? 'offbeat' as const
+          : section.backingRhythm,
       ostinatoDensity,
+      stabDensity,
       ostinatoPeak: ostinatoDensity > 0 ? section.ostinatoPeak ?? ostinatoPeakFor(seed, index) : null,
     };
   });
@@ -137,10 +151,21 @@ function withTransitions(
   source: readonly ArrangementSectionPlan[],
   energies: readonly number[],
   seed: number,
+  texture?: TextureFacet,
 ): ArrangementSectionPlan[] {
+  const loopFlow = texture?.flow === 'loop';
   return source.map((item, index) => {
     const previousEnergy = index > 0 ? energies[index - 1]! : item.backingDensity === 'full' ? 2 : 3;
     const nextEnergy = index + 1 < source.length ? energies[index + 1]! : null;
+    if (loopFlow) {
+      return {
+        ...item,
+        entrance: 'none',
+        exitFill: 'none',
+        exitTransition: nextEnergy !== null && nextEnergy > energies[index]! ? 'hatDrop' : 'none',
+        ostinatoPeak: item.ostinatoDensity > 0 ? ostinatoPeakFor(seed, index) : null,
+      };
+    }
     const deltaIn = energies[index]! - previousEnergy;
     const entrance = index === 0 || (deltaIn > 0 && ((seed + index) & 1) === 0)
       ? 'cymbal'
@@ -157,6 +182,7 @@ function withTransitions(
       ...item,
       entrance,
       exitFill,
+      exitTransition: 'none',
       ostinatoPeak: item.ostinatoDensity > 0 ? ostinatoPeakFor(seed, index) : null,
     };
   });
@@ -274,23 +300,51 @@ export function arrangementPlanFor(
  * エコーを持たず、sustain は伴奏を再打鍵せずドラムを落とし、pulse は厚い伴奏を格子で刻む。
  */
 function withSectionTextures(plan: ArrangementPlan, form: SongFormSpec): ArrangementPlan {
-  if (!form.sections.some((spec) => spec.texture !== undefined && spec.texture !== 'normal')) return plan;
+  if (!form.sections.some((spec) => (
+    (spec.texture !== undefined && spec.texture !== 'normal')
+    || (spec.mute !== undefined && spec.mute.length > 0)
+  ))) return plan;
   const sections = plan.sections.map((section, index) => {
-    const texture = form.sections[index]?.texture ?? 'normal';
-    if (texture === 'normal') return section;
-    return {
-      ...section,
-      backingRhythm: texture === 'sustain' ? 'sustain' as const : 'stab' as const,
-      // 伴奏の刻み方はテクスチャが決める(伴奏型の選択は無効。validateForm が明示指定を弾く)。
-      accompaniment: 'pad' as const,
-      backingDensity: 'full' as const,
-      drum: texture === 'sustain' ? 'breakdown' as const : section.drum,
-      echo: false,
-      counterDensity: 0 as const,
-      ostinatoDensity: 0 as const,
-      ostinatoPeak: null,
-      ostinatoTuplet: null,
-    };
+    const spec = form.sections[index];
+    const texture = spec?.texture ?? 'normal';
+    const mutedLayers = spec?.mute ? [...spec.mute] : [];
+    let next: ArrangementSectionPlan = section;
+    if (texture === 'sustain' || texture === 'pulse') {
+      next = {
+        ...next,
+        backingRhythm: texture === 'sustain' ? 'sustain' as const : 'stab' as const,
+        // 伴奏の刻み方はテクスチャが決める(伴奏型の選択は無効。validateForm が明示指定を弾く)。
+        accompaniment: 'pad' as const,
+        backingDensity: 'full' as const,
+        drum: texture === 'sustain' ? 'breakdown' as const : next.drum,
+        echo: false,
+        counterDensity: 0 as const,
+        ostinatoDensity: 0 as const,
+        stabDensity: 0 as const,
+        ostinatoPeak: null,
+        ostinatoTuplet: null,
+      };
+    } else if (texture === 'groove') {
+      next = {
+        ...next,
+        drum: 'base' as const,
+        echo: false,
+        counterDensity: 0 as const,
+      };
+    }
+    if (mutedLayers.length > 0) {
+      next = {
+        ...next,
+        mutedLayers,
+        ...(mutedLayers.includes('ostinato')
+          ? { ostinatoDensity: 0 as const, ostinatoPeak: null, ostinatoTuplet: null }
+          : {}),
+        ...(mutedLayers.includes('counter') ? { counterDensity: 0 as const } : {}),
+        ...(mutedLayers.includes('stab') ? { stabDensity: 0 as const } : {}),
+        ...(mutedLayers.includes('lead') ? { echo: false } : {}),
+      };
+    }
+    return next;
   });
   return { ...plan, sections };
 }
@@ -331,7 +385,7 @@ function planArrangement(
     const minimum = sortedEnergy[0]!;
     const sections = energies.map((energy) => section(
       energy >= median ? 'full' : 'sparse',
-      energy === minimum ? 'breakdown' : energy > median ? 'sectionB' : 'base',
+      energy === minimum && texture?.flow !== 'loop' ? 'breakdown' : energy > median ? 'sectionB' : 'base',
     ));
     const rankedHigh = sections.map((_, index) => index).filter((index) => index > 0).sort((a, b) => (
       energies[b]! - energies[a]! || ((a + seed) % 5) - ((b + seed) % 5)
@@ -373,7 +427,7 @@ function planArrangement(
           && (textureStrategy === 'classic' || textureStrategy === 'arpDrive')
           ? 'echo'
           : 'none';
-        sections[absenceIndex] = section('sparse', 'breakdown', absenceDevice);
+        sections[absenceIndex] = section('sparse', texture?.flow === 'loop' ? 'base' : 'breakdown', absenceDevice);
       }
       if (returnIndex >= 0) {
         sections[returnIndex] = section('full', 'sectionB', returnDeviceFor(textureStrategy, songPlan));
@@ -386,11 +440,11 @@ function planArrangement(
         };
       }
     }
-    const plannedSections = withTransitions(sections, energies, seed);
+    const plannedSections = withTransitions(sections, energies, seed, texture);
     plannedSections.forEach((section, index) => {
       section.leadColor = LEAD_COLOR_BY_ROLE[songPlan?.form.sections[index]?.role ?? 'hook'];
     });
-    if (arrangementPolicy?.emphasizeReturn) {
+    if (arrangementPolicy?.emphasizeReturn && texture?.flow !== 'loop') {
       if (absenceIndex >= 0) plannedSections[absenceIndex]!.exitFill = 'full';
       if (returnIndex >= 0) plannedSections[returnIndex]!.entrance = 'cymbal';
     }
@@ -425,18 +479,18 @@ function planArrangement(
   const high = firstFull ? 0 : 1;
   const sections = [
     section(firstFull ? 'full' : 'sparse', firstFull ? 'sectionB' : 'base'),
-    section(firstFull ? 'sparse' : 'full', firstFull ? 'breakdown' : 'sectionB'),
+    section(firstFull ? 'sparse' : 'full', firstFull ? (texture?.flow === 'loop' ? 'base' : 'breakdown') : 'sectionB'),
   ];
   if (textureStrategy === 'counterDrive') sections[high] = section('full', 'sectionB', 'counter2');
   else if (textureStrategy === 'arpDrive') {
-    sections[low] = section('sparse', low === 0 ? 'base' : 'breakdown', 'echo');
+    sections[low] = section('sparse', low === 0 ? 'base' : (texture?.flow === 'loop' ? 'base' : 'breakdown'), 'echo');
     sections[high] = section('full', 'sectionB', 'arp1');
   } else if (textureStrategy === 'bassDrive') sections[low] = section('sparse', 'base', 'counter1');
   else if (textureStrategy === 'hybrid') {
     sections[low] = section('sparse', 'base', 'counter1');
     sections[high] = section('full', 'sectionB', 'arp1');
   } else sections[low] = section('sparse', 'base', 'counter1');
-  const plannedSections = withTransitions(sections, energies, seed);
+  const plannedSections = withTransitions(sections, energies, seed, texture);
   plannedSections.forEach((section, index) => {
     section.leadColor = LEAD_COLOR_BY_ROLE[songPlan?.form.sections[index]?.role ?? 'hook'];
   });

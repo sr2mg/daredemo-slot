@@ -38,9 +38,15 @@ export function generateBass(ctx: ComposeContext): NoteEvent[] {
     const texture = textureAt(bar);
     return texture === 'sustain' ? 'sustain' : texture === 'pulse' ? 'octave8' : style.bass.pattern;
   };
+  const [bassLo, bassHi] = style.bass.range ?? [36, 50];
+  const bassTopLimit = Math.max(64, bassHi + 14);
+  const bassMutedAt = (bar: number): boolean => (
+    (arrangementPlan.sections[sectionIndexAt(form, bar)]?.mutedLayers ?? []).includes('bass')
+  );
   let previousAnchor: number | null = null;
   for (const c of chords) {
     const chordBar = Math.floor(c.beat / 4);
+    if (bassMutedAt(chordBar)) continue;
     const grid = gridAt(chordBar);
     const feel = feelAt(chordBar);
     const bassPattern = patternAt(chordBar);
@@ -48,8 +54,8 @@ export function generateBass(ctx: ComposeContext): NoteEvent[] {
     // 分数コード(bassPc)があればそれをアンカーにする(ペダルはラインより優先)。
     // ペダルは区間の主音(区間ごとの転調に追従)。
     const anchorPc = arrangementPlan.bassRole === 'pedal' ? keyRootAt(Math.floor(c.beat / 4)) : (c.bassPc ?? c.rootPc);
-    // アンカーは直前アンカーへの最短連結(D#2..D3窓)。固定写像だとE/D#間で11半音跳ぶ。
-    const root = nearestWithPc(previousAnchor ?? 43, [anchorPc], 36, 50);
+    // アンカーは直前アンカーへの最短連結(既定 C2..D3窓、様式が range を持てばその窓)。
+    const root = nearestWithPc(previousAnchor ?? Math.min(43, bassHi), [anchorPc], bassLo, bassHi);
     previousAnchor = root;
     if (bassPattern === 'rootFifth') {
       // 五度は和音の品質に追従する（dimは減5度、augは増5度）。機械的な+7で和声外に落とさない。
@@ -69,6 +75,29 @@ export function generateBass(ctx: ComposeContext): NoteEvent[] {
       // 持続サブ: コードイベントごとに1音を長く保つ。倍速ドラムに対する低音の
       // 持続(速度対比)が様式の核なので、刻まずイベント長のほぼ全部を鳴らす。
       bass.push({ beat: c.beat, dur: Math.max(0.5, c.dur - 0.1), midi: root });
+    } else if (bassPattern === 'sync16') {
+      // 4つ打ちキックの裏を縫う16分シンコペ・ベース(ハウス系)。
+      const fine = grid.sixteenthSteps;
+      const unit = 4 / fine;
+      const startStep = Math.round((c.beat - chordBar * 4) / unit);
+      const endStep = Math.round((c.beat + c.dur - chordBar * 4) / unit);
+      const template = fine === 16 ? [0, 3, 6, 7, 11, 14, 15] : [0, 2, 5, 8, 11];
+      const barPlan = phrasePlan.bars[chordBar];
+      const isCadenceBar = barPlan?.cadence !== null && barPlan?.cadence !== undefined;
+      const octaveLimit = Math.max(52, bassHi + 12);
+      const active = template.filter((s) => s >= startStep && s < endStep);
+      active.forEach((s, idx) => {
+        const beat = grooveBeat(chordBar * 4 + s * unit, feel);
+        const nextStep = active[idx + 1] ?? endStep;
+        const nextBeat = grooveBeat(chordBar * 4 + nextStep * unit, feel);
+        const octavePop = fine === 16 && s === 14 && !isCadenceBar && root + 12 <= octaveLimit;
+        bass.push({
+          beat,
+          dur: Math.min(0.32, Math.max(0.14, (nextBeat - beat) * 0.82)),
+          midi: octavePop ? root + 12 : root,
+        });
+      });
+      if (active.length === 0) bass.push({ beat: grooveBeat(c.beat, feel), dur: 0.28, midi: root });
     } else if (bassPattern === 'kickSync') {
       // キック同期シンコペ: 実際に鳴るキックに同置し、各キックの2×16分後
       // (同一コードイベント内のみ)で応答する。応答位置もキック由来なので、
@@ -104,6 +133,7 @@ export function generateBass(ctx: ComposeContext): NoteEvent[] {
 
   for (const barPlan of phrasePlan.bars) {
     const bar = barPlan.bar;
+    if (bassMutedAt(bar)) continue;
     // テクスチャ区間は終止も接近音も持たない(持続低音・連打をそのまま保つ)。
     if (textureAt(bar) !== 'normal') continue;
     const bassPattern = patternAt(bar);
@@ -142,7 +172,7 @@ export function generateBass(ctx: ComposeContext): NoteEvent[] {
       }
     };
     if (barPlan.cadence === 'closed') {
-      last.midi = nearestWithPc(last.midi, [endRootPc], 36, 64);
+      last.midi = nearestWithPc(last.midi, [endRootPc], bassLo, bassTopLimit);
     } else if (barPlan.cadence === 'open') {
       // 開放終止の5度は和音の品質に追従する(dimは減5度、augは増5度。rootFifth刻みと同じ規則。
       // 機械的な+7だと短調のiiDim上で和声外の完全5度に落ちる)。持続サブは長音を保って
@@ -151,15 +181,15 @@ export function generateBass(ctx: ComposeContext): NoteEvent[] {
       const fifthPc = ([7, 6, 8] as const)
         .map((interval) => (endRootPc + interval) % 12)
         .find((pc) => endChord.pcs.includes(pc)) ?? endRootPc;
-      placeSustainedCadenceNote(nearestWithPc(last.midi, [fifthPc], 36, 64));
+      placeSustainedCadenceNote(nearestWithPc(last.midi, [fifthPc], bassLo, bassTopLimit));
     } else if (barPlan.cadence === 'half' || barPlan.cadence === 'turnaround') {
       // 様式の終止作法(半音接近・和声音接近)は語法が許すときだけ。和風は全音階の経過音へ。
       if (idiom.allowsStyledBassCadence && style.bass.cadence === 'chromatic') {
         const approachPc = (nextAnchorPc + (phraseGesture.at(-1)!.direction === 1 ? 11 : 1)) % 12;
-        last.midi = nearestWithPc(last.midi, [approachPc], 36, 64);
+        last.midi = nearestWithPc(last.midi, [approachPc], bassLo, bassTopLimit);
       } else if (idiom.allowsStyledBassCadence && style.bass.cadence === 'chordTone') {
-        const nextAnchorMidi = nearestWithPc(last.midi, [nextAnchorPc], 36, 64);
-        const approachMidi = nearestWithPc(nextAnchorMidi, endChord.pcs, 36, 64);
+        const nextAnchorMidi = nearestWithPc(last.midi, [nextAnchorPc], bassLo, bassTopLimit);
+        const approachMidi = nearestWithPc(nextAnchorMidi, endChord.pcs, bassLo, bassTopLimit);
         placeSustainedCadenceNote(approachMidi);
       } else {
         const dir = phraseGesture.at(-1)!.direction;
@@ -173,7 +203,7 @@ export function generateBass(ctx: ComposeContext): NoteEvent[] {
         const pickup: NoteEvent = {
           beat: grooveBeat(bar * 4 + pickupOffset, feel),
           dur: 0.35,
-          midi: nearestWithPc(last.midi, [approachPc], 36, 64),
+          midi: nearestWithPc(last.midi, [approachPc], bassLo, bassTopLimit),
           velocity: Math.max(0.4, barPlan.dynamic - 0.1),
           articulation: 'staccato',
           role: 'structural',
@@ -185,7 +215,7 @@ export function generateBass(ctx: ComposeContext): NoteEvent[] {
       // 小節内順次進行(装置on時): 終止小節以外でも、次のアンカーへ3半音以上跳ぶなら
       // 8分裏へ音階上の接近音を1つ挟み、ラインの前進を終止部の外へも広げる。
       // 接近音の選び方はdiatonicPickupと同じ「目標から進行方向の逆へ音階を辿る」規則。
-      const nextMidi = nearestWithPc(last.midi, [nextAnchorPc], 36, 64);
+      const nextMidi = nearestWithPc(last.midi, [nextAnchorPc], bassLo, bassTopLimit);
       const gap = nextMidi - last.midi;
       if (Math.abs(gap) >= 3) {
         const dir = gap > 0 ? 1 : -1;
@@ -200,7 +230,7 @@ export function generateBass(ctx: ComposeContext): NoteEvent[] {
           const pickup: NoteEvent = {
             beat: grooveBeat(bar * 4 + pickupOffset, feel),
             dur: 0.35,
-            midi: nearestWithPc(nextMidi - dir, [approachPc], 36, 64),
+            midi: nearestWithPc(nextMidi - dir, [approachPc], bassLo, bassTopLimit),
             velocity: Math.max(0.4, barPlan.dynamic - 0.1),
             articulation: 'staccato',
             role: 'structural',

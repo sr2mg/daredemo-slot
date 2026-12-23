@@ -1,3 +1,4 @@
+import { arrangementSectionFor } from '../core/music/arrangement.js';
 import { isMuted } from './stage.js';
 import type { BgmMix } from './stage.js';
 import type { NesVoiceOptions, NoteEvent, Piece } from '../core/music/types.js';
@@ -205,6 +206,9 @@ function prepareNesRender(piece: Piece, options: NesVoiceOptions = {}, mix?: Bgm
   }
   const chordBacking: (NoteEvent & { volume: number })[] = [];
   for (const chord of piece.chords) {
+    if (chord.beat >= piece.loopStartBeat && arrangementSectionFor(piece, chord.beat).mutedLayers.includes('backing')) {
+      continue;
+    }
     const third = chord.midis[1] ?? chord.midis[0]!;
     const fifth = chord.midis[2] ?? third;
     for (const step of offbeatBackingRiff(piece, chord, 'onset')) {

@@ -138,7 +138,7 @@ export function BgmAssignPanel({ player }: { player: SfxPlayer }) {
         {error && <p className="badge-ng">{error}</p>}
         <p className="panel-note">
           曲の作成・保存・削除は作曲スタジオで行います。保存した曲はここに並び、音源設定のままボーナス中に鳴ります
-          （PCM の曲は OPLL 編曲で代替）。🔊は BGM 全体の音量です。
+          （PCM の曲は OPLL 編曲で代替。モダンシンセの曲は内蔵シンセでそのまま鳴ります）。🔊は BGM 全体の音量です。
         </p>
       </div>
     </details>

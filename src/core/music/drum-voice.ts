@@ -4,10 +4,12 @@
  * オープンハット・拍節アクセントの導出は後段の drum-articulation.ts。
  */
 
+import { DRUM_GHOST } from './drum-articulation.js';
 import { barInSection, closesWithCadence, sectionIndexAt } from './form.js';
 import { drumPatternFor, effectiveGroove } from './grid.js';
 import type { GridDef } from './grid.js';
 import { grooveBeat, grooveFor, tripletHatOffsets } from './groove.js';
+import { kitUsesHat } from './theory.js';
 import type { ComposeContext } from './compose-context.js';
 import type { DrumEvent } from './types.js';
 
@@ -18,6 +20,7 @@ export function generateDrums(ctx: ComposeContext): DrumEvent[] {
   // 打楽器のない編成(弾き語り)では、フィル・シンバル・ブレイクダウンも含めて何も敷かない。
   if (style.percussion.kind === 'none') return drums;
   const kit = style.percussion;
+  const hasHat = kitUsesHat(kit);
   // スタイル譜(16 分)を小節の格子へ導いたもの(4x2 は恒等)。格子ごとに一度だけ導く。
   const derivedCache = new Map<string, readonly number[]>();
   const derived = (grid: GridDef, pattern: readonly number[]): readonly number[] => {
@@ -46,6 +49,7 @@ export function generateDrums(ctx: ComposeContext): DrumEvent[] {
     if (ctx.songPlan.form.sections[sectionIndex]!.texture === 'sustain') continue;
     const offsetInSection = barInSection(form, bar);
     const sectionPlan = arrangementPlan.sections[sectionIndex] ?? arrangementPlan.sections[0]!;
+    if (sectionPlan.mutedLayers.includes('drums')) continue;
     const pattern = sectionPlan.drum === 'sectionB' ? kit.sectionB : kit;
     if (offsetInSection === 0 && sectionPlan.entrance === 'cymbal') {
       drums.push({ beat: bar * 4, inst: 'cymbal' });
@@ -54,6 +58,7 @@ export function generateDrums(ctx: ComposeContext): DrumEvent[] {
       && offsetInSection === form.sections[sectionIndex]!.bars - 1
       && bar !== bars - 1;
     const hasFill = sectionTransition && sectionPlan.exitFill !== 'none';
+    const hatDrop = sectionTransition && sectionPlan.exitTransition === 'hatDrop';
     // 小節の格子: 細かい格子の総数と 1 拍ぶん。フィル帯は最終拍、ブレイクダウンは拍頭の偶奇で
     // キック/スネアを交替し拍の中点にハット(4x2 では従来の 16 分位置と同じ)。
     const grid = gridAt(bar);
@@ -67,6 +72,18 @@ export function generateDrums(ctx: ComposeContext): DrumEvent[] {
     for (let s = 0; s < fine; s++) {
       const beat = grooveBeat(bar * 4 + (s * 4) / fine, feel);
       if (hasFill && s >= fillStart) {
+        if (!hasHat) {
+          // ハットを持たない太鼓・シンバル編成(行進曲): タム・ハットは使わず、大太鼓の頭と
+          // クレッシェンドする小太鼓ロールで次区間の頭(シンバル)へ押し込む。
+          if (s === fillStart && patternAt(grid, kit.kick, bar, s)) drums.push({ beat, inst: 'kick' });
+          const rollStart = sectionPlan.exitFill === 'full' ? fillStart : fillStart + Math.floor(perPulse / 2);
+          if (s >= rollStart) {
+            const span = Math.max(1, fine - 1 - rollStart);
+            const progress = (s - rollStart) / span;
+            pushDrum(beat, 'snare', 0.42 + 0.58 * progress);
+          }
+          continue;
+        }
         if (sectionPlan.exitFill === 'full') {
           if (s === fillStart && patternAt(grid, kit.kick, bar, s)) drums.push({ beat, inst: 'kick' });
           if (s === fillStart) drums.push({ beat, inst: 'snare' });
@@ -91,6 +108,12 @@ export function generateDrums(ctx: ComposeContext): DrumEvent[] {
       if (sectionPlan.drum === 'breakdown') {
         const onPulse = s % perPulse === 0;
         const pulse = s / perPulse;
+        if (!hasHat) {
+          // 行進曲の静かな区間: 強拍の大太鼓と裏拍の小太鼓弱打だけで歩みを保つ。
+          if (onPulse && pulse % 2 === 0) pushDrum(beat, 'kick', 0.72);
+          if (s % perPulse === Math.floor(perPulse / 2)) pushDrum(beat, 'snare', DRUM_GHOST);
+          continue;
+        }
         if (onPulse && pulse % 2 === 0) drums.push({ beat, inst: 'kick' });
         if (onPulse && pulse % 2 === 1) drums.push({ beat, inst: 'snare' });
         if (hatOverlay === 'none' && s % perPulse === perPulse / 2) drums.push({ beat, inst: 'hat' });
@@ -98,7 +121,15 @@ export function generateDrums(ctx: ComposeContext): DrumEvent[] {
       }
       pushDrum(beat, 'kick', patternAt(grid, pattern.kick, bar, s));
       pushDrum(beat, 'snare', patternAt(grid, pattern.snare, bar, s));
-      if (hatOverlay === 'none') pushDrum(beat, 'hat', patternAt(grid, pattern.hat, bar, s));
+      if (hatOverlay === 'none' && !(hatDrop && s >= anchorFine)) {
+        pushDrum(beat, 'hat', patternAt(grid, pattern.hat, bar, s));
+      }
+      if (pattern.cymbal) {
+        const cymbalLevel = patternAt(grid, pattern.cymbal, bar, s);
+        if (cymbalLevel > 0 && !(s === 0 && offsetInSection === 0 && sectionPlan.entrance === 'cymbal')) {
+          pushDrum(beat, 'cymbal', cymbalLevel);
+        }
+      }
     }
     if (hatOverlay === 'triplet') {
       // 三連を常時ロールとして足さず、元のスタイル譜(この小節の16ステップ窓)を三連位置へ写す。
@@ -107,7 +138,9 @@ export function generateDrums(ctx: ComposeContext): DrumEvent[] {
         ? 0
         : barPlan.cadence === 'turnaround' || hasFill
           ? 3
-          : 4;
+          : hatDrop
+            ? 2
+            : 4;
       const hatWindowStart = (bar * 16) % pattern.hat.length;
       const hatWindow = pattern.hat.slice(hatWindowStart, hatWindowStart + 16);
       for (let quarter = 0; quarter < quarters; quarter++) {

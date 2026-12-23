@@ -20,12 +20,14 @@ export const DIMINUTION_POLICY_LABELS: Record<'auto' | DiminutionPolicy, string>
   off: 'なし',
   light: '軽め（約1/3を細分）',
   rich: '濃いめ（約2/3を細分）',
+  dotted: '付点16分（タッカ・行進曲）',
 };
 
 /** 埋める確率(%)。骨格全対を埋めると機械的になるため常に抽選を残す。 */
 const FILL_PERCENT: Record<Exclude<DiminutionPolicy, 'off'>, number> = {
   light: 35,
   rich: 70,
+  dotted: 55,
 };
 
 export interface DiminutionOptions {
@@ -100,6 +102,38 @@ export function applyDiminution(
     if (blocked.some((beat) => beat > from.beat + 0.05 && beat < to.beat - 0.05)) continue;
     const interval = to.midi - from.midi;
     const scale = scaleAtBeat(from.beat);
+
+    if (policy === 'dotted') {
+      // 付点8分+16分(タッカ): ストレートの4分対(間隔≈1拍)だけを「付点8分+到達直前の16分1音」に割る。
+      // ×3 の格子(12/8=6/8系マーチ)やスウィングでは maxGap が 0.75 以下なので発火せず、3連骨格へ譲る。
+      if (gap < 0.95) continue;
+      if (nextInt(100) >= percent) continue;
+      const pickupBeat = to.beat - 0.25;
+      if (pickupBeat <= from.beat + 0.05) continue;
+      // 同音・順次・4度以上の上行ファンファーレ跳躍(ソ・・ソ・ド)は同音踏み切り、
+      // 3度跳躍や大きい下行は到達音へ最も近い音階経過音(無ければ同音)を置く。
+      let pickupMidi = from.midi;
+      if (Math.abs(interval) >= 3 && interval < 5) {
+        const lo = Math.min(from.midi, to.midi);
+        const hi = Math.max(from.midi, to.midi);
+        const between: number[] = [];
+        for (let midi = lo + 1; midi < hi; midi++) {
+          if (scale.includes(midi % 12)) between.push(midi);
+        }
+        if (between.length > 0) {
+          pickupMidi = between.reduce((best, midi) => (
+            Math.abs(midi - to.midi) < Math.abs(best - to.midi) ? midi : best
+          ));
+        }
+      } else if (interval <= -5) {
+        const stepAbove = stepOnScaleLocal(to.midi, 1, scale);
+        if (stepAbove !== null && stepAbove >= compassLo && stepAbove <= compassHi && stepAbove < from.midi) {
+          pickupMidi = stepAbove;
+        }
+      }
+      insertFigure(from, to, [pickupMidi], [pickupBeat]);
+      continue;
+    }
 
     if (interval === 0) {
       // 刺繍音: 同音反復の間に隣の音組織音を1音。方向は抽選(上下とも古典的に等価)。

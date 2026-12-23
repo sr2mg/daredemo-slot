@@ -13,6 +13,7 @@ import type {
   AccompanimentFigure,
   BarGrouping,
   BassLinePolicy,
+  DiminutionPolicy,
   DuetPolicy,
   GlidePolicy,
   HarmonicFunction,
@@ -109,6 +110,8 @@ export const CHORDS: Record<string, ChordDef> = {
   vi: chord(9, 'm', 'tonic'),
   IVM7: chord(5, 'M7', 'predominant'),
   III7: chord(4, '7', 'dominant'),
+  /** V への二次ドミナント(ドッペルドミナント V/V)。行進曲の前半株で半終止の V を強く呼ぶ。 */
+  II7: chord(2, '7', 'dominant'),
   ii7: chord(2, 'm7', 'predominant'),
   iii7: chord(4, 'm7', 'tonic'),
   vi7: chord(9, 'm7', 'tonic'),
@@ -671,6 +674,106 @@ export const PROGRESSIONS: ProgressionDef[] = [
       [1, 1, 1, 0], // iv → iv・♭VII → I・vi → V（和声リズムを詰める）
     ],
   },
+  {
+    id: 'march-period',
+    name: '行進曲の平行楽節（II7→V）',
+    feel: 'ドッペルドミナント半終止と明快な終止',
+    tonality: 'major',
+    // 行進曲の株(8小節=4小節×2周)を、前半は V/V(II7)→V の半終止、後半は V→I の完全終止(ループ末は V)で
+    // 組める4小節スロット。II7 を選ぶレシピはすべて4小節目頭を V(単独 V または V・I)で受け、偽解決しない。
+    realizations: {
+      minor: {
+        slots: [
+          [['i']],
+          [['i'], ['VI'], ['iv'], ['iiDim'], ['i', 'VI']],
+          [['II7'], ['iv', 'II7'], ['iv']],
+          [['V7m'], ['V7m', 'i'], ['i']],
+        ],
+      },
+    },
+    slots: [
+      [['I']],
+      [['I'], ['vi'], ['IV'], ['ii'], ['I', 'vi']],
+      [['II7'], ['IV', 'II7'], ['IV']],
+      [['V'], ['V', 'I'], ['I']],
+    ],
+    defaultChoice: [0, 0, 0, 0], // I → I → II7 → V（王道の前句半終止）
+    variations: [
+      [0, 1, 0, 1], // I → vi → II7 → V・I（vi を経て V→I で閉じる後句）
+      [0, 2, 1, 0], // I → IV → IV・II7 → V（下属和音から半音上行で V へ押す）
+      [0, 4, 2, 1], // I → I・vi → IV → V・I（ダイアトニックに閉じる終止句）
+      [0, 3, 0, 1], // I → ii → II7 → V・I（ii→II7→V→I の半音上行ライン）
+      [0, 4, 1, 0], // I → I・vi → IV・II7 → V（和声リズムを動かして半終止へ）
+    ],
+  },
+  {
+    id: 'deep-house-loop',
+    name: 'ディープハウス循環（♭VIM7–v7–♭VIM7–i7）',
+    feel: '浮遊する短調の8小節ループ・属七なし',
+    tonality: 'minor',
+    realizations: {
+      major: {
+        slots: [
+          [['IVM7']],
+          [['IVM7']],
+          [['iii7']],
+          [['iii7']],
+          [['IVM7'], ['ii7'], ['IVM13']],
+          [['IVM7'], ['ii7', 'IVM7'], ['Vadd9']],
+          [['vi7'], ['vi7add11'], ['V6']],
+          [['vi7'], ['iii7'], ['ii7', 'vi7'], ['Vadd9', 'vi7']],
+        ],
+      },
+    },
+    slots: [
+      [['VImaj7']],
+      [['VImaj7']],
+      [['v7']],
+      [['v7']],
+      [['VImaj7'], ['iv7'], ['VIM13']],
+      [['VImaj7'], ['iv7', 'VImaj7'], ['VII']],
+      [['i7'], ['i7add11'], ['VIIm7']],
+      [['i7'], ['v7'], ['iv7', 'i7'], ['VII', 'i7']],
+    ],
+    defaultChoice: [0, 0, 0, 0, 0, 0, 0, 0],
+    variations: [
+      [0, 0, 0, 0, 0, 1, 0, 0],
+      [0, 0, 0, 0, 1, 0, 0, 1],
+      [0, 0, 0, 0, 2, 0, 1, 0],
+      [0, 0, 0, 0, 0, 2, 2, 2],
+      [0, 0, 0, 0, 1, 1, 0, 3],
+    ],
+  },
+  {
+    id: 'house-vamp',
+    name: 'ハウス・ヴァンプ（i7–iv7）',
+    feel: 'ミニマルな2コード循環・深夜フロア',
+    tonality: 'minor',
+    realizations: {
+      major: {
+        slots: [
+          [['vi7'], ['vi7add11']],
+          [['vi7'], ['IVM7'], ['vi7', 'Vadd9']],
+          [['ii7'], ['IVM13'], ['V6']],
+          [['ii7'], ['iii7'], ['ii7', 'iii7'], ['Vadd9', 'vi7']],
+        ],
+      },
+    },
+    slots: [
+      [['i7'], ['i7add11']],
+      [['i7'], ['VImaj7'], ['i7', 'VII']],
+      [['iv7'], ['iv9sus4'], ['VIIm7']],
+      [['iv7'], ['v7'], ['iv7', 'v7'], ['VII', 'i7']],
+    ],
+    defaultChoice: [0, 0, 0, 0],
+    variations: [
+      [0, 1, 0, 0],
+      [0, 0, 1, 1],
+      [1, 0, 0, 2],
+      [0, 2, 2, 3],
+      [1, 1, 0, 1],
+    ],
+  },
 ];
 
 const progressionRealizationCache = new WeakMap<
@@ -756,7 +859,7 @@ export function chordScalePcs(
  * スタイルを追加してテーブルを忘れるとコンパイルエラーになる。
  * 保存曲のstyleIdは任意文字列で来るので、参照時はstyleLookup()で照合する。
  */
-export const STYLE_IDS = ['eurobeat', 'rock', 'kmmo', 'ska', 'garage2step', 'dnb', 'acoustic', 'breaks'] as const;
+export const STYLE_IDS = ['eurobeat', 'rock', 'kmmo', 'ska', 'garage2step', 'dnb', 'acoustic', 'breaks', 'march', 'deepHouse'] as const;
 export type StyleId = (typeof STYLE_IDS)[number];
 
 export const isStyleId = (value: string): value is StyleId =>
@@ -772,7 +875,7 @@ export function styleForId(styleId: string): StyleDef | undefined {
   return STYLES.find((style) => style.id === styleId);
 }
 
-/** 16分グリッドの発音強度の譜(kick/snare/hat)。 */
+/** 16分グリッドの発音強度の譜(kick/snare/hat + 任意の合わせシンバル cymbal)。 */
 export interface DrumKitPatterns {
   /**
    * 値は 0=休符 / 1=通常打 / 中間値=ゴースト(DRUM_GHOST、ベロシティとして鳴る)。
@@ -782,6 +885,17 @@ export interface DrumKitPatterns {
   kick: readonly number[];
   snare: readonly number[];
   hat: readonly number[];
+  /** 強拍の合わせシンバル等(行進曲)。省略=平時は鳴らさない(区間頭・終止の合図のみ)。 */
+  cymbal?: readonly number[];
+}
+
+/**
+ * 打楽器キットがハイハットを使う編成か(スタイル譜からの導出)。
+ * ハットを一切持たない太鼓・シンバル編成(行進曲等)では、境界フィルやブレイクダウンでも
+ * ドラムセット固有のハット・タム回しを出さず、スネアロールと大太鼓で分節する。
+ */
+export function kitUsesHat(kit: DrumKitPatterns & { sectionB: DrumKitPatterns }): boolean {
+  return kit.hat.some((v) => v > 0) || kit.sectionB.hat.some((v) => v > 0);
 }
 
 /**
@@ -807,7 +921,9 @@ export interface BassFacet {
    *   8分裏で応答するシンコペ。低域でキックとベースが一体化する編成用。実音列は列挙せず、
    *   キック譜から毎回導出する(percussion が kit であることが前提)。
    */
-  pattern: 'octave8' | 'root8' | 'rootFifth' | 'sustain' | 'kickSync';
+  pattern: 'octave8' | 'root8' | 'rootFifth' | 'sustain' | 'kickSync' | 'sync16';
+  /** ベース音域のアンカー窓 [lo, hi]（省略時は [36, 50] = C2..D3）。 */
+  range?: readonly [number, number];
   /** フレーズ終端で次コードへ接続する作法。 */
   cadence: 'chromatic' | 'chordTone' | 'diatonicPickup';
   /** 刻みのアーティキュレーション既定。省略=staccato(持続低音の長音は常にテヌート)。 */
@@ -828,6 +944,8 @@ export interface MelodyFacet {
   stepwisePercent: number;
   /** 旋律の目標音域中心(MIDI)。省略=78。テッシトゥーラ変位の基準になる。 */
   center?: number;
+  /** 旋律モチーフの基本格子(省略=8分格子。16は4/4の16分シンコペリフを直接生成)。 */
+  subdivision?: 8 | 16;
   /**
    * 弱拍音の様式的アーティキュレーション。省略=normal。
    * - offbeatStaccato: 弱拍を常にスタッカートで切る(裏打ち感)。
@@ -838,6 +956,8 @@ export interface MelodyFacet {
 
 /** 編成ファセット: テクスチャ戦略の候補・分散和音と対旋律の役割・イントロ型。 */
 export interface TextureFacet {
+  /** 楽曲の流れ方: arc=SRDC物語＋単一頂点(既定)、loop=2小節モチーフ持続＋境界フィル抑止。 */
+  flow?: 'arc' | 'loop';
   /**
    * 編成戦略の候補(声部予算が十分なバックエンド)。省略=全戦略
    * ['counterDrive','arpDrive','bassDrive','hybrid']。seedは候補内の選択にだけ使う。
@@ -909,8 +1029,8 @@ export function closingEndingFor(form: FormFacet | undefined): SongEnding {
 export interface DeviceDefaults {
   /** テンション方針(tension.ts)。 */
   tension?: 'soft' | 'lush';
-  /** ディミニューション密度(diminution.ts)。 */
-  diminution?: 'light' | 'rich';
+  /** ディミニューション方針(diminution.ts)。 */
+  diminution?: Exclude<DiminutionPolicy, 'off'>;
   /** ハモリ(平行下3度、duet.ts)。 */
   duet?: DuetPolicy;
   /** スライド(ポルタメント)指示(glide.ts)。 */
@@ -1270,6 +1390,110 @@ export const STYLES: StyleDef[] = [
     form: { groupings: ['4x2', '4x3', '3x4'], ending: 'ritardando' },
     // 色付けは和音トークン側(add9/6/sus)で持つ。テンション装置で b7 を足すと属7の
     // 牽引力が戻り、主音不在の浮遊が壊れるので装置は宣言しない(off)。
+  },
+  {
+    id: 'march',
+    name: 'マーチ',
+    feel: '行進曲・チューバと後打ちの歩み(BPM120前後)',
+    defaults: {
+      bpm: 120,
+      progressionIds: ['march-period'],
+    },
+    percussion: {
+      kind: 'kit',
+      // 大太鼓: 1・3拍を重く、2・4拍をやや軽く踏む4歩の行進。
+      kick: [1, 0, 0, 0, 0.78, 0, 0, 0, 1, 0, 0, 0, 0.78, 0, 0, 0],
+      // 小太鼓(32ステップ=2小節周期): 裏拍の主打にフラム・ロールの弱打を添える。
+      // 4x3(12/8=6/8×2のスーザ系マーチ)へ導出すると「ウン・ー・タ / ウン・タ・タ / タ・ー・タ」になる。
+      snare: [
+        0, 0, 1, 0, 0, 0, 1, DRUM_GHOST, 0, 0, 1, 0, 0, DRUM_GHOST, 1, DRUM_GHOST,
+        1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, DRUM_GHOST, 0, DRUM_GHOST, 1, 1,
+      ],
+      // ハイハットは使わない(kitUsesHat=false となり、境界フィルや導入も小太鼓ロールになる)。
+      hat: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      // 平時は2小節の頭だけに控えめな合わせシンバルを添える。
+      cymbal: [
+        0.72, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      ],
+      sectionB: {
+        kick: [
+          1, 0, 0, 0, 0.82, 0, 0, 0, 1, 0, 0, 0, 0.82, 0, 0, 0,
+          1, 0, 0, 0, 0.82, 0, 0, 0, 1, 0, 0.72, 0, 1, 0, 0, 0,
+        ],
+        snare: [
+          0, 0, 1, DRUM_GHOST, 0, DRUM_GHOST, 1, DRUM_GHOST, 0, 0, 1, 0, 0, DRUM_GHOST, 1, DRUM_GHOST,
+          1, 0, 1, DRUM_GHOST, 0, 0, 1, 0, 0, DRUM_GHOST, 1, DRUM_GHOST, 0, DRUM_GHOST, 1, 1,
+        ],
+        hat: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        // 高揚区間(第2株・Grandioso)は強拍(1・3拍)で大太鼓と合わせシンバルが一体化する。
+        cymbal: [0.85, 0, 0, 0, 0, 0, 0, 0, 0.72, 0, 0, 0, 0, 0, 0, 0],
+      },
+    },
+    // チューバ役: 各拍頭で根音と5度を交互に踏み、フレーズ末は音階を歩いて次コードへ渡す。
+    bass: { pattern: 'rootFifth', cadence: 'diatonicPickup', articulation: 'staccato' },
+    melody: {
+      // 拍頭(0,2,4,6)を強く保って4分対を残し、そこへ dotted 細分が付点8分+16分(タッカ)を挿す。
+      onsetWeights: [100, 38, 86, 44, 100, 36, 84, 52],
+      density: [4, 5],
+      gate: 0.74,
+      stepwisePercent: 62,
+      center: 77,
+    },
+    texture: {
+      strategies: ['counterDrive', 'bassDrive', 'hybrid'],
+      compactStrategy: 'counterDrive',
+      // 和声層(ホルン)が全通常区間で後打ち(・チャッ・チャッ)を刻み、ベース(ブン・)と噛み合う。
+      accompaniment: ['offbeat'],
+      introRoles: ['fanfare'],
+      counter: { maxDur: { counterline: 1.2, response: 0.6 } },
+    },
+    devices: {
+      // 4/4(4x2)では4分対を付点8分+16分(タッカ)へ割り、12/8(4x3=6/8系マーチ)では3連骨格へ譲る。
+      diminution: 'dotted',
+      // 金管・木管の平行下3度ハモリ。
+      duet: 'on',
+    },
+    // 単純拍子マーチ(4/4=2/4×2)と複合拍子マーチ(12/8=6/8×2、スーザ系)の両方を許す。
+    form: { groupings: ['4x2', '4x3'] },
+  },
+  {
+    id: 'deepHouse',
+    name: 'ディープハウス',
+    feel: '暗いLP・4つ打ち・持続ループとサイドチェイン(BPM128)',
+    defaults: {
+      bpm: 128,
+      progressionIds: ['deep-house-loop', 'house-vamp'],
+    },
+    percussion: {
+      kind: 'kit',
+      kick: [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+      snare: [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+      hat: [0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0],
+      sectionB: {
+        kick: [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+        snare: [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+        hat: [0, 0, 1, 0, 0, DRUM_GHOST, 1, 0, 0, 0, 1, 0, 0, DRUM_GHOST, 1, 0],
+      },
+    },
+    bass: { pattern: 'sync16', cadence: 'chordTone', articulation: 'staccato', range: [28, 43] },
+    melody: {
+      onsetWeights: [65, 50, 80, 60, 65, 55, 82, 70],
+      density: [4, 6],
+      gate: 0.65,
+      stepwisePercent: 72,
+      center: 79,
+      subdivision: 16,
+    },
+    texture: {
+      flow: 'loop',
+      strategies: ['arpDrive', 'hybrid'],
+      compactStrategy: 'bassDrive',
+      accompaniment: ['pad', 'padAndStab'],
+      introRoles: ['groove'],
+    },
+    devices: { tension: 'lush' },
+    form: { ending: 'fade' },
   },
 ];
 

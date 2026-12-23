@@ -5,6 +5,7 @@
  */
 
 import type { ChannelNote } from '../../audio/opll-arrange.js';
+import { arrangementSectionFor } from '../../core/music/arrangement.js';
 import { STAGE_ROLES } from '../../audio/stage.js';
 import type { StageRole } from '../../audio/stage.js';
 import { INTRO_ROLE_LABELS } from '../../core/music/types.js';
@@ -20,6 +21,7 @@ export const ROLE_LABELS: Record<StageRole, string> = {
   counter: '副旋律',
   ostinato: '分散和音',
   backing: '伴奏',
+  stab: 'スタブ',
   bass: 'ベース',
   drums: 'ドラム',
 };
@@ -31,6 +33,7 @@ export const ROLE_COLORS: Record<StageRole, string> = {
   counter: '#4fc3f7',
   ostinato: '#ce93d8',
   backing: '#81c784',
+  stab: '#4db6ac',
   bass: '#7986cb',
   drums: '#b0bec5',
 };
@@ -157,7 +160,10 @@ export function scoreLanes(piece: Piece): Lane[] {
     duet: pitch(piece.duet),
     counter: pitch(piece.counterMelody),
     ostinato: pitch(piece.ostinato),
-    backing: piece.chords.flatMap((chord) => chord.midis.map((midi) => ({ beat: chord.beat, dur: chord.dur, row: midi }))),
+    backing: piece.chords
+      .filter((chord) => chord.beat < piece.loopStartBeat || !arrangementSectionFor(piece, chord.beat).mutedLayers.includes('backing'))
+      .flatMap((chord) => chord.midis.map((midi) => ({ beat: chord.beat, dur: chord.dur, row: midi }))),
+    stab: pitch(piece.stab),
     bass: pitch(piece.bass),
     drums: piece.drums.map((drum) => ({ beat: drum.beat, dur: DRUM_HIT_BEATS, row: DRUM_ROWS[drum.inst] })),
   };

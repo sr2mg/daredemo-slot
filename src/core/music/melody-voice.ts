@@ -26,6 +26,7 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
     opts, form, bars, style, grooveFeel, songPlan, phrasePlan, phraseGestures, gridAt,
     chordAt, scaleAt, melodyPcsForChord, startMidi, climaxMidi, baseCenter, scaleStepMax,
   } = ctx;
+  const loopFlow = style.texture.flow === 'loop';
   // --- 実音テーマ（melodic-theme.ts） ---
   // 区間ごとに、ジェスチャーと提示リズム族から「音度列×16ステップ」の具体的テーマを
   // 一度だけ確定する。以後の反復・引用・展開はすべてこの度数列からの決定論的導出で、
@@ -74,7 +75,7 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
   // 下げる)。変奏反復は提示のアンカーを継いでフックをリテラルに繰り返し(平行ピリオド)、
   // リテラル帰還は元フレーズのアンカー(=実音高)を継ぐ。
   const pairCount = Math.ceil(bars / 2);
-  const climaxPair = phrasePlan.climaxBar >> 1;
+  const climaxPair = loopFlow ? -1 : phrasePlan.climaxBar >> 1;
   const phraseAnchors: number[] = [];
   const sectionStartAnchors: number[] = [];
   for (let pair = 0; pair < pairCount; pair++) {
@@ -119,7 +120,7 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
     let anchor = nearestWithPc(center, pairChordPcs);
     if (appliesReturnRegister) anchor = nearestWithPc(anchor + returnRegister!.offset, pairChordPcs);
     const span = themeDegreeSpan(pairTheme);
-    const ceiling = pair === climaxPair ? MELODY_HI : climaxMidi - 1;
+    const ceiling = loopFlow || pair === climaxPair ? MELODY_HI : climaxMidi - 1;
     // アンカーの歩みは区間の調の音組織で(区間ごとの転調に追従)。
     const scalePcs = pairSection.scalePcs;
     for (let guard = 0; guard < 24; guard++) {
@@ -199,11 +200,18 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
     // 4小節区間は1小節=1機能のSRDCなので、毎小節テーマの前半(問い)を実現する
     // (提示→リテラル反復→展開→結論の1小節版。フックが4小節で3回聴こえる)。
     const phraseStepOffset = sectionDesign.bars === 4 ? 0 : (offsetInSection % 2) * steps;
-    const center = bar === phrasePlan.climaxBar
+    const center = !loopFlow && bar === phrasePlan.climaxBar
       ? MELODY_HI - 2
       : baseCenter + barPlan.energy - 2 + barPlan.registerOffset;
-    const onsets: number[] = [];
-    barPlan.rhythm.forEach((on, step) => on && onsets.push(step));
+    const isRiff16 = barPlan.riff16Steps !== undefined;
+    const barSteps = isRiff16 ? grid.sixteenthSteps : steps;
+    const barUnitBeats = isRiff16 ? grid.stepBeats / 2 : grid.stepBeats;
+    const barAnchorStep = isRiff16 ? anchorStep * 2 : anchorStep;
+    const targetStepInBar = barPlan.targetStep === null
+      ? null
+      : isRiff16 ? barPlan.targetStep * 2 : barPlan.targetStep;
+    const onsets: number[] = barPlan.riff16Steps ? [...barPlan.riff16Steps] : [];
+    if (!barPlan.riff16Steps) barPlan.rhythm.forEach((on, step) => on && onsets.push(step));
     const borrowsExternalMotif = barPlan.motifSourceBar < sectionDesign.startBar
       || barPlan.motifSourceBar >= sectionDesign.startBar + sectionDesign.bars;
     const barTheme = borrowsExternalMotif && borrowedThemes[sectionDesign.index] !== null
@@ -215,51 +223,53 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
     const sequenceAscending = phrasePlan.climaxBar > bar
       || (phrasePlan.climaxBar < bar && sectionRng(sectionStreamSeed(opts, sectionDesign.id), sectionDesign.index, 0x5345_5144).nextInt(2) === 0);
     pendingAppoggiaturaResolution = null;
-    if (barPlan.phraseFunction !== 'departure' || offsetInSection % 2 === 0) lastSequenceHead = null;
+    if (loopFlow || barPlan.phraseFunction !== 'departure' || offsetInSection % 2 === 0) lastSequenceHead = null;
 
     for (let index = 0; index < onsets.length; index++) {
       const step = onsets[index]!;
-      const logicalBeat = bar * 4 + stepBeat(grid, step);
+      const logicalBeat = bar * 4 + (isRiff16 ? step * barUnitBeats : stepBeat(grid, step));
       const beat = grooveBeat(logicalBeat, grooveFeel);
       const chord = chordAt(logicalBeat);
       const structuralPcs = melodyPcsForChord(chord);
       // 強拍は小節頭とアンカー(4x2 では 1・3 拍目)。
-      const strong = step === 0 || step === anchorStep;
+      const strong = step === 0 || step === barAnchorStep;
+      const isClimaxHit = !loopFlow && bar === phrasePlan.climaxBar && step === 0;
       // 単一頂点: 頂点音以外の吸着・受けは頂点未満に束縛する(無制限の最寄り探索は頂点を越える)。
-      const ceiling = bar === phrasePlan.climaxBar && step === 0 ? MELODY_HI : climaxMidi - 1;
-      const phraseStep = phraseStepOffset + step;
+      const ceiling = loopFlow || isClimaxHit ? MELODY_HI : climaxMidi - 1;
+      const phraseStep = isRiff16 ? (offsetInSection % 2) * steps + Math.floor(step / 2) : phraseStepOffset + step;
+      const odd16Offset = isRiff16 && step % 2 === 1 ? (step % 4 === 3 ? -1 : 1) : 0;
       let midi: number;
       let resolvedAppoggiatura = false;
-      if (bar === phrasePlan.climaxBar && step === 0) {
+      if (isClimaxHit) {
         midi = climaxMidi;
-      } else if (barPlan.targetStep === step && barPlan.targetPc !== null) {
+      } else if (targetStepInBar === step && barPlan.targetPc !== null) {
         // 応答小節は、先に決めた終止音（終止音度の物語）へ実際に到達させる。
         if (barPlan.cadence === 'turnaround') {
           // ループの渡し先は固定のstartMidiでなく、実際のA冒頭へ合わせる(turnaroundLandingFor)。
           midi = turnaroundLanding ?? nearestWithPc(phraseAnchors[0] ?? startMidi, [barPlan.targetPc]);
-        } else if (bar + 1 === phrasePlan.climaxBar) {
+        } else if (!loopFlow && bar + 1 === phrasePlan.climaxBar) {
           midi = bridgeWithPc(prev, climaxMidi, [barPlan.targetPc], MELODY_LO, climaxMidi - 1);
         } else {
           // クライマックス未満で束縛する。天井近くの候補を選んでから後段のクランプで
           // 1オクターブ落とすと、終止への跳躍が突然11半音級になる。
           midi = nearestWithPc(
-            prev + Math.round((center - prev) / 2), [barPlan.targetPc], MELODY_LO, climaxMidi - 1,
+            prev + Math.round((center - prev) / 2), [barPlan.targetPc], MELODY_LO, ceiling,
           );
         }
       } else if (pendingAppoggiaturaResolution !== null) {
         // 倚音の解決音（強拍で保持した非和声音を2度の和声音で受ける）。
         midi = pendingAppoggiaturaResolution;
         resolvedAppoggiatura = true;
-      } else if (bar === phrasePlan.climaxBar && index === 1 && onsets[0] === 0) {
+      } else if (!loopFlow && bar === phrasePlan.climaxBar && index === 1 && onsets[0] === 0) {
         // クライマックスの受け: 頂点の直後は反行順次で降りる（均衡跳躍の古典則）。
         midi = stepOnScale(prev, -1, scaleAt(chord));
-      } else if (barPlan.anacrusis && step === steps - 1) {
+      } else if (barPlan.anacrusis && step === barSteps - 1) {
         // 弱起: 次フレーズのアンカー（クライマックス小節なら頂点音）の2度下から掛かる。
-        const nextAnchor = bar + 1 === phrasePlan.climaxBar
+        const nextAnchor = !loopFlow && bar + 1 === phrasePlan.climaxBar
           ? climaxMidi
           : phraseAnchors[(bar + 1) >> 1] ?? barAnchor;
         midi = stepOnScale(nextAnchor, -1, scaleAt(chord));
-      } else if (barPlan.phraseFunction === 'departure' && !borrowsExternalMotif) {
+      } else if (!loopFlow && barPlan.phraseFunction === 'departure' && !borrowsExternalMotif) {
         // ゼクエンツ: テーマ末尾断片を半小節ごとに2度ずつ移して繰り返す
         // (断片化→反復進行→終止のリキダーションというセンテンス構文の展開)。
         // 強拍に落ちる断片音は直後の強拍規則で和声へ量子化されるが、弱拍の断片音と
@@ -290,7 +300,7 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
         // 提示・変奏反復・結論の引用・リテラル帰還は、すべて同じ度数列のここを通る。
         // 歩く音組織は小節のコードスケール(変位音がキーの音階を局所上書きした音組織)。
         // 度数は不変のまま、V7の導音やIV7の♮6のような変位へ旋律が追従する。
-        midi = realizeDegree(barAnchor, barTheme.degreeByStep[phraseStep] ?? 0, scaleAt(chord), MELODY_LO, MELODY_HI);
+        midi = realizeDegree(barAnchor, (barTheme.degreeByStep[phraseStep] ?? 0) + odd16Offset, scaleAt(chord), MELODY_LO, MELODY_HI);
       }
       pendingAppoggiaturaResolution = null;
       const nextPlannedStep = index + 1 < onsets.length ? onsets[index + 1]! : null;
@@ -299,8 +309,8 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
       // 狭い音域の端(単一オクターブしか候補のない音級)への跳躍を半減させる。
       const bridgesToCadence = (
         barPlan.targetPc !== null
-        && nextPlannedStep === barPlan.targetStep
-        && step !== barPlan.targetStep
+        && nextPlannedStep === targetStepInBar
+        && step !== targetStepInBar
         // 倚音の解決音は2度解決が契約なので、終止への橋渡しで上書きしない。
         && !resolvedAppoggiatura
       );
@@ -309,7 +319,7 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
         const goal = barPlan.cadence === 'turnaround'
           ? turnaroundLanding ?? nearestWithPc(phraseAnchors[0] ?? startMidi, [barPlan.targetPc!])
           : nearestWithPc(
-            prev + Math.round((center - prev) / 2), [barPlan.targetPc!], MELODY_LO, climaxMidi - 1,
+            prev + Math.round((center - prev) / 2), [barPlan.targetPc!], MELODY_LO, ceiling,
           );
         midi = bridgeWithPc(prev, goal, strong ? chord.pcs : scaleAt(chord));
       }
@@ -319,8 +329,8 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
       // 踏み切りは、跳躍の直後(3音目)が弱拍で受けられる小節だけに置く。受けが不可能だと
       // 音域最下部の踏み切りだけが残り、そこからの通常旋律が畳めない大跳躍になる。
       if (
-        bar === phrasePlan.signatureLeapBar && step === 0 && onsets.length >= 3
-        && onsets[2] !== anchorStep
+        !loopFlow && bar === phrasePlan.signatureLeapBar && step === 0 && onsets.length >= 3
+        && onsets[2] !== barAnchorStep
       ) {
         // 踏み切りは音域最下部の和声音。ここからでないと9半音超をクライマックス未満に収められない。
         midi = nearestWithPc(MELODY_LO + 1, structuralPcs, MELODY_LO, MELODY_LO + 4);
@@ -333,7 +343,7 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
         const leapMidi = hi >= lo ? nearestWithPc(hi, structuralPcs, lo, hi) : -1;
         const followUp = onsets[index + 1];
         // 直後を弱拍の順次で受け止められるときだけ跳ぶ（均衡跳躍をデバイス側で保証する）。
-        const canBalance = followUp !== undefined && followUp !== anchorStep;
+        const canBalance = followUp !== undefined && followUp !== barAnchorStep;
         if (leapMidi >= lo && leapMidi <= hi && canBalance) {
           midi = leapMidi;
           isSignatureLeapNote = true;
@@ -350,8 +360,8 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
         signatureStepBack = null;
       }
       if (
-        !(bar === phrasePlan.climaxBar && step === 0)
-        && !(barPlan.cadence === 'turnaround' && step === barPlan.targetStep)
+        !isClimaxHit
+        && !(barPlan.cadence === 'turnaround' && step === targetStepInBar)
         && !isSignatureLeapNote
         && Math.abs(midi - prev) > 9
       ) {
@@ -359,7 +369,7 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
         midi = nearestWithPc(prev, [midi % 12]);
         if (
           Math.abs(midi - prev) > 9
-          && !(barPlan.targetStep === step && barPlan.targetPc !== null)
+          && !(targetStepInBar === step && barPlan.targetPc !== null)
         ) {
           // 音域端では畳む先のオクターブが範囲外になり得る。その場合は音級を諦め、
           // 9半音以内の音組織音で受ける(終止目標音は音級が契約なので対象外)。
@@ -368,8 +378,8 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
           midi = nearestWithPc(prev + (midi > prev ? 6 : -6), strong ? structuralPcs : scaleAt(chord));
         }
       }
-      if (!(bar === phrasePlan.climaxBar && step === 0) && midi >= climaxMidi) {
-        const allowedPcs = barPlan.targetStep === step && barPlan.targetPc !== null
+      if (!loopFlow && !isClimaxHit && midi >= climaxMidi) {
+        const allowedPcs = targetStepInBar === step && barPlan.targetPc !== null
           ? [barPlan.targetPc]
           : strong
             ? structuralPcs
@@ -381,8 +391,8 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
       // 非和声のまま保持し、次の発音を解決音として予約する(できなければ従来どおり吸着)。
       if (
         strong
-        && !(bar === phrasePlan.climaxBar && step === 0)
-        && !(barPlan.targetStep === step && barPlan.targetPc !== null)
+        && !isClimaxHit
+        && !(targetStepInBar === step && barPlan.targetPc !== null)
         && !structuralPcs.includes(((midi % 12) + 12) % 12)
       ) {
         let keptAsAppoggiatura = false;
@@ -390,7 +400,7 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
         // 非和声音からの同音連打・跳躍で入ると、直前音が宙吊りのまま残る。
         const approachedProperly = chordAt(prevBeat).pcs.includes(((prev % 12) + 12) % 12)
           || (Math.abs(midi - prev) <= 2 && midi !== prev);
-        if (barPlan.appoggiaturaStep === step && midi < climaxMidi && approachedProperly) {
+        if (!isRiff16 && barPlan.appoggiaturaStep === step && midi < climaxMidi && approachedProperly) {
           const resolutionStep = [anchorStep + 1, anchorStep + 2].find((candidate) => barPlan.rhythm[candidate]);
           if (resolutionStep !== undefined) {
             const resolutionPcs = melodyPcsForChord(chordAt(bar * 4 + stepBeat(grid, resolutionStep)));
@@ -420,7 +430,7 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
           }
         }
       }
-      if (barPlan.phraseFunction === 'departure' && !borrowsExternalMotif && strong) {
+      if (!loopFlow && barPlan.phraseFunction === 'departure' && !borrowsExternalMotif && strong) {
         lastSequenceHead = midi;
       }
       const intervalFromPrev = Math.abs(midi - prev);
@@ -434,7 +444,7 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
       if (
         !strong
         && melody.length > 0
-        && barPlan.targetStep !== step
+        && targetStepInBar !== step
         && !stepwiseFromPrev
         && !chordAt(prevBeat).pcs.includes(prev % 12)
         && !chord.pcs.includes(midi % 12)
@@ -447,23 +457,25 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
           if (Math.abs(midi - prev) > 9) midi = nearestWithPc(prev, [midi % 12], MELODY_LO, ceiling);
         }
       }
-      const nextLeadStep = index + 1 < onsets.length ? onsets[index + 1]! : steps;
-      const nextCounterStep = barPlan.counterSteps.find((counterStep) => counterStep > step) ?? steps;
-      // 装飾は細かい格子(ステップの 2 分割)なので 2 で割ってステップへ。
+      const nextLeadStep = index + 1 < onsets.length ? onsets[index + 1]! : barSteps;
+      const nextCounterStep = barPlan.counterSteps
+        .map((counterStep) => (isRiff16 ? counterStep * 2 : counterStep))
+        .find((counterStep) => counterStep > step) ?? barSteps;
+      // 装飾は細かい格子(ステップの 2 分割)なので 8 分格子時は 2 で割ってステップへ。
       const nextOrnamentStep = barPlan.ornamentSteps
-        .map((ornamentStep) => ornamentStep / 2)
-        .find((ornamentStep) => ornamentStep > step) ?? steps;
+        .map((ornamentStep) => (isRiff16 ? ornamentStep : ornamentStep / 2))
+        .find((ornamentStep) => ornamentStep > step) ?? barSteps;
       const boundaryStep = Math.min(nextLeadStep, nextCounterStep, nextOrnamentStep);
-      const boundaryBeat = grooveBeat(bar * 4 + stepBeat(grid, boundaryStep), grooveFeel);
+      const boundaryBeat = grooveBeat(bar * 4 + (isRiff16 ? boundaryStep * barUnitBeats : stepBeat(grid, boundaryStep)), grooveFeel);
       // 半小節タイ: アンカー(4x2 の 3 拍目)を跨いで保続する音は、跨いだ先(アンカー時点)の和音の
       // 構成音を先に取る(先取音)。跨ぎ先が同じ和音なら和声音への吸着と同義。
-      const tiesOverAnchor = barPlan.anchorTie && step < anchorStep && nextLeadStep > anchorStep;
+      const tiesOverAnchor = !isRiff16 && barPlan.anchorTie && step < barAnchorStep && nextLeadStep > barAnchorStep;
       if (tiesOverAnchor) {
         midi = nearestWithPc(midi, melodyPcsForChord(chordAt(bar * 4 + stepBeat(grid, anchorStep))), MELODY_LO, ceiling);
       }
       // 単一頂点の最終保証(上の束縛で通常は発火しない): 残った逸脱は和声音の範囲で頂点未満へ。
       if (midi > ceiling) {
-        const ceilingPcs = barPlan.targetStep === step && barPlan.targetPc !== null
+        const ceilingPcs = targetStepInBar === step && barPlan.targetPc !== null
           ? [barPlan.targetPc]
           : structuralPcs;
         midi = nearestWithPc(ceiling, ceilingPcs, MELODY_LO, ceiling);
@@ -471,7 +483,7 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
       // ロングトーン: 到達音を次小節の最初の発音（主旋律・副旋律・装飾のどれか）まで保続する。
       // 次小節の格子は次小節の割り方(区間境界で変わる)。
       const nextBarPlan = phrasePlan.bars[bar + 1];
-      const longToneBoundary = barPlan.longToneStep === step && nextBarPlan !== undefined
+      const longToneBoundary = !isRiff16 && barPlan.longToneStep === step && nextBarPlan !== undefined
         ? (() => {
             const nextGrid = gridAt(bar + 1);
             const nextMelodyOnset = nextBarPlan.rhythm.findIndex((on) => on);
@@ -485,16 +497,16 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
         : null;
       const articulation: NoteArticulation = tiesOverAnchor || barPlan.holdUntilBeat !== null
         ? 'tenuto'
-        : barPlan.targetStep === step
+        : targetStepInBar === step
         ? barPlan.ornamentType === 'shake' ? 'ornament' : 'tenuto'
-        : bar === phrasePlan.climaxBar && step === 0
+        : isClimaxHit
           ? 'accent'
           : strong
             ? 'accent'
             : style.melody.articulation === 'offbeatStaccato'
               ? 'staccato'
               // 1 拍以上残せる音(4x2 では 2 ステップ)だけテヌート。
-              : style.melody.articulation === 'longTenuto' && (boundaryStep - step) * grid.stepBeats + 1e-9 >= 1
+              : style.melody.articulation === 'longTenuto' && (boundaryStep - step) * barUnitBeats + 1e-9 >= 1
                 ? 'tenuto'
                 : 'normal';
       const gate = articulation === 'staccato'
@@ -517,7 +529,7 @@ export function generateMelody(ctx: ComposeContext): NoteEvent[] {
         midi,
         velocity,
         articulation,
-        ...(barPlan.targetStep === step && barPlan.ornamentType === 'shake'
+        ...(targetStepInBar === step && barPlan.ornamentType === 'shake'
           ? { ornament: barPlan.ornamentType }
           : {}),
         role: 'structural',

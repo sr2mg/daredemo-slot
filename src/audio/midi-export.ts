@@ -32,6 +32,7 @@ const PART_CHANNELS: Record<PcmPart, number> = {
   ostinato: 3,
   backing: 4,
   bass: 5,
+  stab: 6,
   drums: 9,
 };
 

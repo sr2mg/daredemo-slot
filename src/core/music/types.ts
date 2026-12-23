@@ -57,7 +57,7 @@ export type HarmonicFunction = 'tonic' | 'predominant' | 'dominant' | 'colour';
 // bassline）が持つが、型は ComposeOptions と StyleDef の両方が参照するためここに置く
 // （装置モジュール ⇄ types の型循環を避ける）。
 export type TensionPolicy = 'off' | 'soft' | 'lush';
-export type DiminutionPolicy = 'off' | 'light' | 'rich';
+export type DiminutionPolicy = 'off' | 'light' | 'rich' | 'dotted';
 export type DuetPolicy = 'off' | 'on';
 export type GlidePolicy = 'off' | 'on';
 export type BassLinePolicy = 'off' | 'on';
@@ -284,6 +284,8 @@ export interface RenderConfig {
    * 未指定の旧保存曲は再生環境のグローバル設定で鳴る（従来挙動）。
    */
   pcmVoices?: PcmVoiceOverride;
+  /** モダンシンセ（内蔵VA/FM）の音色・ドラム方式上書き。 */
+  synthVoices?: SynthVoiceOverride;
   /** ファミコン 2A03 モード固有の音色パラメータ。 */
   nes?: NesVoiceOptions;
 }
@@ -345,6 +347,7 @@ export interface NesVoiceOptions {
 export interface VoiceOverride {
   lead?: number;
   backing?: number;
+  stab?: number;
   bass?: number;
   counter?: number;
   ostinato?: number;
@@ -352,9 +355,10 @@ export interface VoiceOverride {
 
 /**
  * PCMのパート語彙。編曲層の役割語彙(audio/stage.ts の StageRole)と同一で、
- * pcm-arrange.ts が両者の一致をコンパイル時に検証する。
+ * sound-backends.test.ts が両者の一致をコンパイル時に検証する。
  */
-export type PcmPart = 'lead' | 'duet' | 'counter' | 'ostinato' | 'backing' | 'bass' | 'drums';
+export const PCM_PARTS = ['lead', 'duet', 'counter', 'ostinato', 'backing', 'stab', 'bass', 'drums'] as const;
+export type PcmPart = (typeof PCM_PARTS)[number];
 
 /** SoundFontのプリセット参照(GMバンク/プログラム)。 */
 export interface PcmPresetRef {
@@ -375,6 +379,36 @@ export interface PcmVoiceOverride extends Partial<Record<PcmPart, PcmPresetRef>>
 }
 
 export type OpllUserPatchId = 'brightLead' | 'metalBell' | 'punchBass';
+
+/** 内蔵モダンシンセ（VA/FM）の音色パッチ識別子。 */
+export const SYNTH_PATCH_IDS = [
+  'fmEp', 'liquidPluck', 'glassBell', 'vocalAir', 'supersawLead', 'softSquare', 'brassLead', 'acidLead', 'nylonPluck',
+  'warmPad', 'airPad', 'epChord', 'organStab',
+  'liquidReese', 'pureSub', 'punchSynthBass', 'fingerBass', 'tubaBass',
+] as const;
+export type SynthPatchId = (typeof SYNTH_PATCH_IDS)[number];
+
+/** 内蔵モダンシンセのドラムキット識別子。 */
+export const SYNTH_DRUM_KIT_IDS = ['liquid', 'tight909', 'punchy', 'acoustic'] as const;
+export type SynthDrumKitId = (typeof SYNTH_DRUM_KIT_IDS)[number];
+
+/** モダンシンセのドラム供給モード。synth=完全内蔵、hybrid=内蔵芯+SF2トップ、sample=SF2全体。 */
+export const SYNTH_DRUM_MODES = ['synth', 'hybrid', 'sample'] as const;
+export type SynthDrumMode = (typeof SYNTH_DRUM_MODES)[number];
+
+/** パート別の内蔵モダンシンセ音色・ドラム方式上書き。未指定項目はスタイル既定。 */
+export interface SynthVoiceOverride {
+  lead?: SynthPatchId;
+  leadColorVoices?: Partial<Record<LeadColorSlot, SynthPatchId>>;
+  duet?: SynthPatchId;
+  counter?: SynthPatchId;
+  ostinato?: SynthPatchId;
+  backing?: SynthPatchId;
+  stab?: SynthPatchId;
+  bass?: SynthPatchId;
+  drumKit?: SynthDrumKitId;
+  drumMode?: SynthDrumMode;
+}
 
 // ---------------------------------------------------------------------------
 // 音イベント（Piece の声部要素）
@@ -484,6 +518,8 @@ export interface PhraseBarPlan {
   registerOffset: number;
   /** sustain テクスチャの区間頭: step 0 の音をこの本編拍まで保続する(他は null)。 */
   holdUntilBeat: number | null;
+  /** 16分シンコペリフ小節の16分ステップ列(0..15)。省略時は通常の格子(rhythm)。 */
+  riff16Steps?: readonly number[];
 }
 
 export interface PhrasePlan {
@@ -508,10 +544,10 @@ export interface ArrangementSectionPlan {
   backingDensity: 'sparse' | 'full';
   /**
    * 伴奏の刻み方。normal=様式どおり(パッド/裏打ち)。sustain=同じボイシングが続く間は再打鍵しない。
-   * beat=各拍頭でブロックコードを打つ(伴奏型 chords)。stab=格子の各ステップで短く刻む
-   * (パワーコードの連打)。区間テクスチャと伴奏型から導く。
+   * beat=各拍頭でブロックコードを打つ(伴奏型 chords)。offbeat=各拍の裏で短くブロックコードを切る
+   * (伴奏型 offbeat)。stab=格子の各ステップで短く刻む(パワーコードの連打)。区間テクスチャと伴奏型から導く。
    */
-  backingRhythm: 'normal' | 'sustain' | 'beat' | 'stab';
+  backingRhythm: 'normal' | 'sustain' | 'beat' | 'offbeat' | 'stab';
   /** 区間の伴奏型(SectionSpec.accompaniment の実効値。省略時は様式の候補から力で選ぶ)。 */
   accompaniment: AccompanimentFigure;
   echo: boolean;
@@ -521,12 +557,18 @@ export interface ArrangementSectionPlan {
   /** 次区間へのフィル。境界ごとに同じフィルを貼らない。 */
   exitFill: 'none' | 'light' | 'full';
   counterDensity: 0 | 1 | 2;
+  /** 独立したコードスタブ(和声2層目)の密度。0=休止、1=疎、2=密。 */
+  stabDensity: 0 | 1 | 2;
   /** 独立した分散和音の密度。0=休止、1=8分、2=16分主体。 */
   ostinatoDensity: 0 | 1 | 2;
   /** 16分へ加速するフレーズ位置。区間ごとに同じ場所へ固定しない。 */
   ostinatoPeak: PhraseFunction | null;
   /** 連符レイヤーの分割数。nullは基準グリッド。密度1=1小節div等分、密度2=半小節div等分。 */
   ostinatoTuplet: TupletDivision | null;
+  /** 区間末尾の遷移処理(ループ様式でフィル代わりにハットを抜く等)。省略='none'。 */
+  exitTransition?: 'none' | 'hatDrop';
+  /** この区間で意図的にミュートするパート群(SectionSpec.mute の実効値)。 */
+  mutedLayers: readonly PcmPart[];
   /**
    * 主旋律の音色パレット番号(0=看板)。音色でフォームを分節する管弦楽法の基本:
    * 新しいセクション=新しい色。実音色は各レンダラのパレットが解決する。
@@ -579,9 +621,10 @@ export type BarGrouping = '4x2' | '4x3' | '3x4';
 export type SectionEnergy = 1 | 2 | 3 | 4 | 5;
 /**
  * loop=最終小節をターンアラウンドで頭へ渡す(BGM)。final=導出した終止で閉じる(曲)。
- * ritardando=final に加え、最終 2 小節を減速し終止和音を延ばす(tempo.ts)。
+ * ritardando=final に加え、最終 2 小節を減速して終止和音を延ばす(tempo.ts)。
+ * fade=終止和音やターンアラウンドを強制せず、ビートのままフェードアウトで閉じる(クラブ系)。
  */
-export type SongEnding = 'loop' | 'final' | 'ritardando';
+export type SongEnding = 'loop' | 'final' | 'ritardando' | 'fade';
 
 /** 他区間のフレーズを部分引用する宣言(loop16 の「ループ直前にフックを予告」など)。 */
 export interface SectionQuote {
@@ -612,8 +655,14 @@ export interface SectionSpec {
   quote?: SectionQuote;
   /** 省略=曲既定(ComposeInput.progressionId)。 */
   progressionId?: string;
-  /** 省略=曲既定。区間ごとの転調。 */
+  /** 省略=曲既定。区間ごとの転調(絶対pc)。 */
   keyRoot?: number;
+  /**
+   * 曲のキー(ComposeInput.keyRoot)からの相対転調(半音 1..11。下属調=5、全音上=2)。
+   * どのキーで鳴らしても同じ度数関係へ転調するプリセット曲型(行進曲のトリオ等)が使う。
+   * 明示の keyRoot があれば keyRoot が優先。
+   */
+  keyOffset?: number;
   /** 省略=曲既定。平行長調のサビなど。 */
   tonality?: Tonality;
   /** 省略=4x2(4/4)。主題・引用の元区間とは同じ割り方であること(validateForm)。 */
@@ -633,26 +682,31 @@ export interface SectionSpec {
    * (validateForm)。
    */
   accompaniment?: AccompanimentFigure;
+  /** この区間でミュートするパート群(レイヤー加減算)。 */
+  mute?: readonly PcmPart[];
 }
 
-export type SectionTexture = 'normal' | 'sustain' | 'pulse';
+export type SectionTexture = 'normal' | 'sustain' | 'pulse' | 'groove';
 
 /**
  * 和声層が拍を刻む型(区間の伴奏型)。
  * - pad: 和音の変化点でだけ再打鍵する保続(装置型の様式の既定)。
  * - chords: 各拍頭でブロックコードを打つ。
+ * - offbeat: 各拍の裏(4/4 の 8 分裏、12/8 の 3 連の 3 つ目)で短くブロックコードを切る後打ち。
  * - arpeggio8: 格子のステップ(4/4 の 8 分)で分散和音を回す。
  * - arpeggio16: 加速帯で細かい格子(4/4 の 16 分)へ加速する分散和音。
+ * - padAndStab: 持続パッド(backing)を維持しつつ、シンコペの独立スタブ層(stab)を重ねる。
  * 分散和音は独立アルペジオの予算があるバックエンドでだけ鳴り、無ければ chords へ落ちる。
+ * スタブ層は chordStabLayer 能力が無いバックエンドでは pad へ落ちる。
  */
-export type AccompanimentFigure = 'pad' | 'chords' | 'arpeggio8' | 'arpeggio16';
+export type AccompanimentFigure = 'pad' | 'chords' | 'offbeat' | 'arpeggio8' | 'arpeggio16' | 'padAndStab';
 
 export interface SongFormSpec {
   sections: readonly SectionSpec[];
   ending: SongEnding;
 }
 
-export type FormPresetId = 'loop4' | 'loop8' | 'loop16' | 'arc40' | 'song' | 'songHemiola';
+export type FormPresetId = 'loop4' | 'loop8' | 'loop16' | 'arc40' | 'march' | 'song' | 'songHemiola' | 'deepHouse';
 /** 保存される曲型: プリセットidか明示の区間列。 */
 export type SongFormRef = FormPresetId | SongFormSpec;
 export type IntroLeadGesture =
@@ -718,6 +772,8 @@ export interface SongSectionPlan {
   texture: SectionTexture;
   /** 区間の伴奏型の指定(SectionSpec.accompaniment)。auto は編成計画が様式の候補から力で選ぶ。 */
   accompaniment: AccompanimentFigure | 'auto';
+  /** 区間でミュートするパート群(SectionSpec.mute の実効値)。 */
+  mute: readonly PcmPart[];
   /** 0..4。同じリズム型を全セクションへ貼らないためのモチーフ変奏族。 */
   rhythmVariant: RhythmVariant;
   /** 提示・変奏反復・展開・結論ごとのリズム族。区間内も同じ2小節を貼り続けない。 */
@@ -845,6 +901,8 @@ export interface Piece {
   counterMelody: NoteEvent[];
   /** リフと別に推進力を担当する分散和音。チップ別編曲で優先度を付けて配線する。 */
   ostinato: NoteEvent[];
+  /** 持続パッドと別層でシンコペーションするコードスタブ。 */
+  stab: NoteEvent[];
   /** 主旋律に下3度で並走するハモリ。声部予算のあるバックエンドだけが鳴らす。 */
   duet: NoteEvent[];
   bass: NoteEvent[];

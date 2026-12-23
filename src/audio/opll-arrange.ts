@@ -29,7 +29,7 @@ type MelodicPart = Exclude<StageRole, 'drums'> | 'doubling' | 'subKick';
 /** 旋律パート → ミックスの役割(ミュート/ソロの単位)。エコー再発音はリード、サブキックはドラムに属す。 */
 const PART_ROLE: Record<MelodicPart, StageRole> = {
   lead: 'lead', doubling: 'lead', duet: 'duet', counter: 'counter', ostinato: 'ostinato',
-  backing: 'backing', bass: 'bass', subKick: 'drums',
+  backing: 'backing', stab: 'stab', bass: 'bass', subKick: 'drums',
 };
 
 /** チャンネル表示用: 旋律6chへ割り当てた1音(ch=0..5)、または声部不足で落とした1音(ch=null)。 */
@@ -85,7 +85,7 @@ export function defaultVoicesFor(styleId: string): StyleVoices {
 /** 上書きから有効な音色（ユーザー音色0〜内蔵15）だけ拾う。 */
 function pickVoices(override?: VoiceOverride): Partial<StyleVoices> {
   const out: Partial<StyleVoices> = {};
-  for (const part of ['lead', 'backing', 'bass', 'counter', 'ostinato'] as const) {
+  for (const part of ['lead', 'backing', 'stab', 'bass', 'counter', 'ostinato'] as const) {
     const voice = override?.[part];
     if (typeof voice === 'number' && Number.isInteger(voice) && voice >= 0 && voice <= 15) {
       out[part] = voice;
@@ -168,6 +168,7 @@ const PART_PRIORITY: Record<MelodicPart, number> = {
   counter: 75,
   ostinato: 65,
   backing: 50,
+  stab: 48,
   // ハモリは「声部が空いているときだけ鳴る」低優先度枠(実機ドライバの様式)。
   duet: 45,
   doubling: 30,
@@ -201,6 +202,7 @@ const emptyPartStats = (): VoiceAllocationStats['parts'] => ({
   counter: { assigned: 0, dropped: 0 },
   ostinato: { assigned: 0, dropped: 0 },
   backing: { assigned: 0, dropped: 0 },
+  stab: { assigned: 0, dropped: 0 },
   duet: { assigned: 0, dropped: 0 },
   doubling: { assigned: 0, dropped: 0 },
 });
@@ -342,6 +344,29 @@ export function arrangePiece(
   for (const note of bassNotes) candidates.push(noteCandidate('bass', note, voices.bass, 2));
   for (const note of piece.counterMelody) candidates.push(noteCandidate('counter', note, voices.counter, 5));
   for (const note of piece.ostinato ?? []) candidates.push(noteCandidate('ostinato', note, voices.ostinato, 7));
+  // 和声スタブは同時刻の和音から上声1音(カラートーン優先)だけを抜いて単音chへ収める。
+  if (piece.stab.length > 0) {
+    const stabVoice = voices.stab ?? voices.backing;
+    const byBeat = new Map<number, NoteEvent[]>();
+    for (const note of piece.stab) {
+      const key = Math.round(note.beat * 1000);
+      const bucket = byBeat.get(key) ?? [];
+      bucket.push(note);
+      byBeat.set(key, bucket);
+    }
+    for (const group of byBeat.values()) {
+      const first = group[0]!;
+      const chord = piece.chords.find((c) => c.beat <= first.beat && first.beat < c.beat + c.dur) ?? piece.chords[0];
+      const colorPcs = chord?.colorPcs ?? [];
+      const picked = group
+        .filter((n) => colorPcs.includes(((n.midi % 12) + 12) % 12))
+        .sort((a, b) => b.midi - a.midi)[0]
+        ?? [...group].sort((a, b) => b.midi - a.midi)[0]!;
+      const candidate = noteCandidate('stab', picked, stabVoice, 7);
+      candidate.volume = Math.min(15, volumeFor(picked, 7) + 1);
+      candidates.push(candidate);
+    }
+  }
   // ハモリはその区間のリードと同じ音色。優先度45なので混雑時は自然に消える。
   // バランスはここが単独所有: リード比+2段(velocityは主旋律の継承で、調整には使わない)。
   for (const note of piece.duet) {
@@ -384,8 +409,11 @@ export function arrangePiece(
     const lowerVoice = chordToneMidis[1] ?? chordToneMidis[0] ?? chord.midis[1] ?? chord.midis[0]!;
     const upperVoice = colorVoice ?? chordToneMidis[2] ?? lowerVoice;
     const backingSection = arrangementSectionFor(piece, chord.beat);
+    if (chord.beat >= piece.loopStartBeat && backingSection.mutedLayers.includes('backing')) continue;
     const thin = chord.beat < piece.loopStartBeat || backingSection.backingDensity === 'sparse';
-    const texturedBacking = chord.beat >= piece.loopStartBeat && backingSection.backingRhythm !== 'normal';
+    const texturedBacking = chord.beat >= piece.loopStartBeat
+      && backingSection.backingRhythm !== 'normal'
+      && backingSection.backingRhythm !== 'offbeat';
     if (texturedBacking) {
       // sustain: 同じ下声部が続く間は再打鍵せず前の音を延ばす。beat: 各拍頭で次の拍頭まで。
       // stab: 格子の各ステップで短く刻む。
@@ -422,7 +450,7 @@ export function arrangePiece(
           priority: PART_PRIORITY.backing,
         });
       }
-    } else if (voices.backingPattern === 'offbeat') {
+    } else if (voices.backingPattern === 'offbeat' || (chord.beat >= piece.loopStartBeat && backingSection.backingRhythm === 'offbeat')) {
       for (const step of offbeatBackingRiff(piece, chord, 'chordStart')) {
         candidates.push({
           part: 'backing',

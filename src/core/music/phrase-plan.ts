@@ -236,27 +236,69 @@ export function makePhrasePlan(
   const appoggRng = new Xoshiro128((featureSeed ^ 0x4150_5047) >>> 0);
 
   // セクション別テッシトゥーラ: Aは主題の基準。以降の区間は±4半音まで変位し、対比を作る。
+  // 持続ループ様式(flow: 'loop')では音域変位や署名跳躍を入れず、モチーフの反復を保つ。
+  const loopFlow = style.texture.flow === 'loop';
   const sectionCount = sections.length;
-  const registerOffsets: number[] = Array.from({ length: sectionCount }, (_, index) => {
-    if (index === 0) return 0;
-    const choices = [-4, -2, 0, 2, 4] as const;
-    return choices[registerRng.nextInt(choices.length)]!;
-  });
-  if (sectionCount > 1 && !registerOffsets.some((offset) => offset !== 0)) {
+  const registerOffsets: number[] = loopFlow
+    ? Array.from({ length: sectionCount }, () => 0)
+    : Array.from({ length: sectionCount }, (_, index) => {
+      if (index === 0) return 0;
+      const choices = [-4, -2, 0, 2, 4] as const;
+      return choices[registerRng.nextInt(choices.length)]!;
+    });
+  if (!loopFlow && sectionCount > 1 && !registerOffsets.some((offset) => offset !== 0)) {
     registerOffsets[Math.max(1, sectionCount - 2)] = 3;
   }
 
   // 署名跳躍: 低音域の区間(谷の役割、無ければ2番目の区間)の展開頭で一度だけ許す9半音超の跳躍。
   // 高音域からは音域の天井とクライマックスの一意性を壊さずに跳べないため、谷から跳ぶ。
   let signatureLeapBar: number | null = null;
-  if (sectionCount > 1 && leapRng.nextInt(100) < 60) {
+  if (!loopFlow && sectionCount > 1 && leapRng.nextInt(100) < 60) {
     const leapSection = sections.find((section) => section.role === 'relief') ?? sections[1]!;
     const candidateBar = leapSection.startBar + 4;
-    // 旋律を持たない区間(テクスチャ)には跳躍を置けない。
-    if (candidateBar !== climaxBar && candidateBar < bars && leapSection.texture === 'normal') {
+    // 旋律を持たない区間(テクスチャ・leadミュート)には跳躍を置けない。
+    if (candidateBar !== climaxBar && candidateBar < bars && leapSection.texture === 'normal' && !leapSection.mute.includes('lead')) {
       signatureLeapBar = candidateBar;
     }
   }
+
+  // 16分シンコペリフ族(主系列rngとは独立したストリーム。5族×[問い,答え])。
+  const useRiff16 = style.melody.subdivision === 16 && opts.grooveFeel !== 'bounce' && !idiom.usesMa;
+  const riff16Families: (readonly [readonly number[], readonly number[]])[] | null = useRiff16
+    ? (() => {
+      const riffRng = new Xoshiro128((opts.seed ^ 0x5249_4636) >>> 0);
+      const syncopatedPool = [2, 3, 6, 7, 10, 11, 14, 15] as const;
+      const innerPool = [1, 4, 5, 9, 12, 13] as const;
+      const [minRaw, maxRaw] = style.melody.density;
+      const minNotes = Math.max(2, Math.min(8, minRaw));
+      const maxNotes = Math.max(minNotes, Math.min(10, maxRaw));
+      const makeBar = (avoidKey?: string): number[] => {
+        for (let attempt = 0; attempt < 16; attempt++) {
+          const count = minNotes + riffRng.nextInt(maxNotes - minNotes + 1);
+          const picked = new Set<number>();
+          if (riffRng.nextInt(100) < 65) picked.add(0);
+          const shuffledSync = [...syncopatedPool].sort(() => riffRng.nextInt(3) - 1);
+          const shuffledInner = [...innerPool].sort(() => riffRng.nextInt(3) - 1);
+          for (const step of shuffledSync) {
+            if (picked.size >= count) break;
+            if (riffRng.nextInt(100) < 75) picked.add(step);
+          }
+          for (const step of [...shuffledSync, 8, ...shuffledInner]) {
+            if (picked.size >= count) break;
+            picked.add(step);
+          }
+          const steps = [...picked].sort((a, b) => a - b);
+          if (steps.join(',') !== avoidKey) return steps;
+        }
+        return avoidKey === '0,3,6,10,14' ? [0, 3, 7, 11, 14] : [0, 3, 6, 10, 14];
+      };
+      return Array.from({ length: 5 }, () => {
+        const prompt = makeBar();
+        const answer = makeBar(prompt.join(','));
+        return [prompt, answer] as const;
+      });
+    })()
+    : null;
 
   let pendingSustainEntry = false;
   let lastLongToneBar = -8;
@@ -301,10 +343,10 @@ export function makePhrasePlan(
     const dynamicFloor = sectionPlan.drum === 'breakdown' ? 0.46 : 0.58;
     const dynamic = Math.min(1, dynamicFloor + energy * 0.07 + (sectionPlan.backingDensity === 'full' ? 0.04 : 0));
 
-    // テクスチャ区間: sustain は区間頭の 1 音を区間末尾まで保続、pulse は旋律を休ませる。
+    // テクスチャ区間(sustain/pulse/groove)と lead ミュート区間: sustain は区間頭の 1 音を区間末尾まで保続、他は旋律を休ませる。
     // 表現デバイス(終止・対旋律・装飾・間・タイ・倚音・弱起)は持たず、前小節からの持ち越しも切る。
-    if (sectionDesign.texture !== 'normal') {
-      const holds = sectionDesign.texture === 'sustain' && offsetInSection === 0;
+    if (sectionDesign.texture !== 'normal' || sectionDesign.mute.includes('lead')) {
+      const holds = sectionDesign.texture === 'sustain' && !sectionDesign.mute.includes('lead') && offsetInSection === 0;
       pendingSustainEntry = false;
       pendingAnacrusis = false;
       barPlans.push({
@@ -418,7 +460,7 @@ export function makePhrasePlan(
     }
 
     const ornamentSteps: number[] = [];
-    const ornamentType = targetStep !== null ? ornaments.get(bar) ?? null : null;
+    const ornamentType = !loopFlow && targetStep !== null ? ornaments.get(bar) ?? null : null;
     const reserveOrnament = (candidate: number): void => {
       // 装飾は細かい格子(ステップの 2 分割)上。副旋律の予約から 1 ステップ以上離す。
       const candidateBeat = (candidate * grid.stepBeats) / 2;
@@ -470,7 +512,7 @@ export function makePhrasePlan(
     const anacrusisEntry = pendingAnacrusis;
     pendingAnacrusis = false;
     let restStart = false;
-    if (!sustainedEntry && !anacrusisEntry && bar !== climaxBar && bar !== signatureLeapBar) {
+    if (!loopFlow && !sustainedEntry && !anacrusisEntry && bar !== climaxBar && bar !== signatureLeapBar) {
       const departurePrompt = phraseFunction === 'departure' && !isAnswer;
       if (departurePrompt && restRng.nextInt(100) < 30) restStart = true;
       else if (bar === 0 && restRng.nextInt(100) < 20) restStart = true;
@@ -480,7 +522,8 @@ export function makePhrasePlan(
     // ロングトーン: 終止の到達音を次小節の最初の発音まで保続し、下の和声変化をまたがせる。
     let longToneStep: number | null = null;
     if (
-      isAnswer
+      !loopFlow
+      && isAnswer
       && (targetStep === anchorStep || targetStep === lastPulse)
       && counterSteps.every((counterStep) => counterStep <= targetStep!)
       && bar + 1 < bars
@@ -507,7 +550,8 @@ export function makePhrasePlan(
       .filter((step) => step >= grid.pulseSteps[1]! && step < anchorStep);
     let anchorTie = false;
     if (
-      isAnswer
+      !loopFlow
+      && isAnswer
       && (cadence === null || cadence === 'open')
       && !sectionBoundary
       && longToneStep === null
@@ -535,7 +579,8 @@ export function makePhrasePlan(
     let appoggiaturaStep: number | null = null;
     const appoggiaturaResolutionStep = [anchorStep + 1, anchorStep + 2].find((step) => rhythm[step]);
     if (
-      idiom.allowsAppoggiatura
+      !loopFlow
+      && idiom.allowsAppoggiatura
       && ['statement', 'restatement', 'departure'].includes(phraseFunction)
       && rhythm[anchorStep]
       && targetStep !== anchorStep
@@ -559,7 +604,8 @@ export function makePhrasePlan(
     // 衝突するため対象外(語法の宣言)。
     let anacrusis = false;
     if (
-      idiom.allowsAnacrusis
+      !loopFlow
+      && idiom.allowsAnacrusis
       && isAnswer
       && (cadence === null || cadence === 'open')
       && !sectionBoundary
@@ -583,6 +629,26 @@ export function makePhrasePlan(
       pendingAnacrusis = true;
     }
 
+    let riff16Steps: number[] | undefined;
+    if (riff16Families && grouping === '4x2') {
+      const baseSteps = riff16Families[sectionDesign.phraseRhythmVariants[phraseIndex]]![isAnswer ? 1 : 0];
+      let filtered = baseSteps.filter((step) => (
+        !counterSteps.some((cs) => step === cs * 2 || step === cs * 2 + 1)
+      ));
+      if (cadence === 'turnaround') {
+        filtered = filtered.filter((step) => step <= 8);
+        if (!filtered.includes(8)) filtered.push(8);
+        filtered.sort((a, b) => a - b);
+        targetStep = anchorStep;
+      } else if (sectionBoundary && !loopFlow) {
+        filtered = filtered.filter((step) => step <= lastPulse * 2);
+      }
+      if (targetStep !== null && targetPc !== null && !filtered.includes(targetStep * 2)) {
+        filtered.push(targetStep * 2);
+        filtered.sort((a, b) => a - b);
+      }
+      if (filtered.length > 0) riff16Steps = filtered;
+    }
     const role: PhraseBarPlan['role'] = cadence && cadence !== 'open'
       ? 'cadence'
       : isAnswer
@@ -596,6 +662,7 @@ export function makePhrasePlan(
       restStart, sustainedEntry, longToneStep, anchorTie, anacrusis, appoggiaturaStep,
       registerOffset: registerOffsets[sectionIndex] ?? 0,
       holdUntilBeat: null,
+      ...(riff16Steps !== undefined ? { riff16Steps } : {}),
     });
   }
   return { climaxBar, signatureLeapBar, rhythmFamilies, bars: barPlans };

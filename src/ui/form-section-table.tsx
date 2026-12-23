@@ -169,10 +169,10 @@ export function FormSectionTable({ form, defaults, issues, onChange }: {
                     value={section.texture ?? 'normal'}
                     onChange={(e) => update(index, {
                       texture: e.target.value === 'normal' ? undefined : e.target.value as SectionTexture,
-                      // テクスチャ区間は伴奏の刻み方をテクスチャが決める(validateForm)。
-                      ...(e.target.value === 'normal' ? {} : { accompaniment: undefined }),
+                      // sustain / pulse は伴奏の刻み方をテクスチャが決める(validateForm)。
+                      ...(e.target.value === 'sustain' || e.target.value === 'pulse' ? { accompaniment: undefined } : {}),
                     })}
-                    title="ロングトーン=区間頭の1音を保続し伴奏は再打鍵しない・ドラム無し。パワーコード連打=旋律を休ませ開放五度を刻む"
+                    title="ロングトーン=区間頭の1音を保続し伴奏は再打鍵しない・ドラム無し。パワーコード連打=旋律を休ませ開放五度を刻む。グルーヴ=旋律なしでビート・ベース・伴奏を維持"
                     data-testid={`st-section-texture-${index}`}
                   >
                     {SECTION_TEXTURES.map((texture) => (
@@ -186,8 +186,8 @@ export function FormSectionTable({ form, defaults, issues, onChange }: {
                     onChange={(e) => update(index, {
                       accompaniment: e.target.value === 'auto' ? undefined : e.target.value as AccompanimentFigure,
                     })}
-                    title="和声層が拍を刻む型。自動=様式の候補から区間の力で選ぶ(アコースティック: 力1〜2=和音の拍打ち、3〜4=分散和音8分、5=分散和音16分。他の様式=保続)。分散和音は PCM 音源でだけ鳴り、他では和音の拍打ちになる"
-                    disabled={(section.texture ?? 'normal') !== 'normal'}
+                    title="和声層が拍を刻む型。自動=様式の候補から区間の力で選ぶ(マーチ=裏打ち、アコースティック=拍打ち/分散和音、他=保続)。分散和音は独立アルペジオのある音源でだけ鳴り、他では拍打ちになる"
+                    disabled={section.texture === 'sustain' || section.texture === 'pulse'}
                     data-testid={`st-section-accompaniment-${index}`}
                   >
                     <option value="auto">自動</option>
@@ -253,8 +253,11 @@ export function FormSectionTable({ form, defaults, issues, onChange }: {
                 </td>
                 <td>
                   <select
-                    value={section.keyRoot ?? ''}
-                    onChange={(e) => update(index, { keyRoot: e.target.value === '' ? undefined : Number(e.target.value) })}
+                    value={section.keyRoot ?? (section.keyOffset ? ((defaults.keyRoot + section.keyOffset) % 12 + 12) % 12 : '')}
+                    onChange={(e) => update(index, {
+                      keyRoot: e.target.value === '' ? undefined : Number(e.target.value),
+                      keyOffset: undefined,
+                    })}
                     data-testid={`st-section-key-${index}`}
                   >
                     <option value="">曲のキー</option>

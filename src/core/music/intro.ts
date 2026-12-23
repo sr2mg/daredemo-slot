@@ -6,7 +6,7 @@
 
 import {
   CHORDS, MELODY_HI, MELODY_LO, chordName, drumPatternStep, fifthPcOf, harmonicFunctionForToken,
-  chordScalePcs,
+  chordScalePcs, kitUsesHat,
 } from './theory.js';
 import type { StyleDef } from './theory.js';
 import type { MelodicIdiom } from './melodic-idiom.js';
@@ -48,7 +48,9 @@ export function realizeIntro(
   }
   const firstBodyChord = bodyChords[0]!;
   const bodyMotif = bodyMelody.filter((note) => note.beat < 4 && note.role !== 'ornament');
-  const firstLead = bodyMotif[0] ?? bodyMelody[0]!;
+  const firstLead = bodyMotif[0] ?? bodyMelody[0] ?? {
+    beat: 0, dur: 1, midi: nearestWithPc(76, idiom.landingPcs(firstBodyChord.pcs, scalePcs)),
+  };
   const endBeat = 8 - plan.breakBeats;
   const chords: ChordEvent[] = [];
   const chordNames = plan.barPlans.map((barPlan) => (
@@ -238,6 +240,7 @@ export function realizeIntro(
   const drums: DrumEvent[] = [];
   // 打楽器のない編成では導入ジェスチャーも低音と旋律だけで作る。
   const kit = style.percussion.kind === 'kit' ? style.percussion : null;
+  const hasHat = kit ? kitUsesHat(kit) : false;
   for (const barPlan of kit ? plan.barPlans : []) {
     const start = barPlan.bar * 4;
     const addDrum = (beat: number, inst: DrumEvent['inst'], level = 1) => {
@@ -251,6 +254,7 @@ export function realizeIntro(
         addDrum(beat, 'kick', drumPatternStep(kit!.kick, barPlan.bar, step));
         addDrum(beat, 'snare', drumPatternStep(kit!.snare, barPlan.bar, step));
         if (hatOverlay === 'none') addDrum(beat, 'hat', drumPatternStep(kit!.hat, barPlan.bar, step));
+        if (kit!.cymbal) addDrum(beat, 'cymbal', drumPatternStep(kit!.cymbal, barPlan.bar, step));
       }
       if (hatOverlay === 'triplet') {
         const hatWindowStart = (barPlan.bar * 16) % kit!.hat.length;
@@ -265,14 +269,28 @@ export function realizeIntro(
       addDrum(start + 2, 'snare');
     } else if (barPlan.drumGesture === 'fill') {
       addDrum(start, 'kick');
-      addDrum(start + 2, 'snare');
-      addDrum(start + 2.5, 'tom');
-      addDrum(start + 3, 'tom');
-      addDrum(start + 3.5, 'tom');
+      if (!hasHat) {
+        // 行進曲ファンファーレ導入の2小節目: タム回しの代わりにブレイク直前までクレッシェンドする小太鼓ロールで本編へ渡す。
+        const rollOffsets = [2, 2.25, 2.5, 2.75, 3, 3.25, 3.5, 3.75].filter((offset) => start + offset < endBeat);
+        const lastIdx = Math.max(1, rollOffsets.length - 1);
+        rollOffsets.forEach((offset, idx) => {
+          addDrum(start + offset, 'snare', 0.4 + (0.6 * idx) / lastIdx);
+        });
+      } else {
+        addDrum(start + 2, 'snare');
+        addDrum(start + 2.5, 'tom');
+        addDrum(start + 3, 'tom');
+        addDrum(start + 3.5, 'tom');
+      }
     } else if (barPlan.drumGesture === 'countIn') {
-      [1, 2, 3, 3.5].forEach((offset) => addDrum(start + offset, 'hat'));
-      addDrum(start + 2, 'kick');
-      addDrum(start + 3.5, 'snare');
+      if (!hasHat) {
+        [1, 2, 3, 3.5].forEach((offset, idx) => addDrum(start + offset, 'snare', idx < 3 ? 0.55 : 1));
+        addDrum(start + 2, 'kick');
+      } else {
+        [1, 2, 3, 3.5].forEach((offset) => addDrum(start + offset, 'hat'));
+        addDrum(start + 2, 'kick');
+        addDrum(start + 3.5, 'snare');
+      }
     }
   }
   return { chords, melody, bass, drums, chordNames };

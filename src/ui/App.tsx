@@ -24,8 +24,10 @@ import { loadStored, oneOf, saveStored, usePersistentState } from './persist.js'
 import { Subboard } from './subboard.js';
 import type { SubboardView } from './subboard.js';
 import { PANEL_IMAGE, SYMBOL_IMAGES } from './symbol-assets.js';
-import { createReelGlView, LAMPS_ALL_ON } from './reel-gl.js';
-import type { LampLevels, ReelGlView, SymbolLook } from './reel-gl.js';
+import { LAMPS_ALL_ON } from './reel-gl.js';
+import type { LampLevels, SymbolLook } from './reel-gl.js';
+import { createCabinetView, PLAY_H, VIEW_H, VIEW_W } from './cabinet-gl.js';
+import type { CabinetView, ControlId } from './cabinet-gl.js';
 import {
   FLASH_CYCLES,
   FLASH_PERIOD_MS,
@@ -173,14 +175,17 @@ function useBrowserViewport(): BrowserViewport {
   return viewport;
 }
 
-interface ReelColumnProps {
-  strip: readonly string[];
+interface ReelDriverProps {
+  /** 筐体ビュー。WebGL が使えない・まだ作られていない間は null */
+  view: CabinetView | null;
+  reel: number;
+  frames: number;
   /** 停止時の基準コマ番号（コアの stopPosition = 画面の下段） */
   top: number;
   /** モーターへの回転指令（親が作り、押下の量子化にも同じ指令を使う）。null は即時配置 */
   motion: MotorCommand | null;
   /** 上・中・下段のバックライト光量（1 = 通常点灯）。入賞ライン強調などの演出口 */
-  lamps?: LampLevels;
+  lamps: LampLevels;
 }
 
 const symbolLook = (symbol: string): SymbolLook => {
@@ -190,7 +195,7 @@ const symbolLook = (symbol: string): SymbolLook => {
 };
 
 /**
- * リール 1 本の見た目。three.js（reel-gl.ts）で正 n 角柱に図柄を貼り、3 灯のバックライトで裏から照らす。
+ * リール 1 本の駆動。描くのは筐体ビュー（cabinet-gl.ts）で、ここは「いまのコマ位置」を渡すだけ。
  * アニメーションは rAF でビューに直接コマ位置を渡し、React の再レンダリングを毎フレーム走らせない。
  * - 回転はモーターモデル（reel-motor.ts）の軌道を毎フレーム標本化する: 直線加速 → 80rpm の定速
  * - 実機準拠の下流れ: コマ番号が進む（滑る）方向のコマは画面の上から入ってくる。
@@ -198,44 +203,17 @@ const symbolLook = (symbol: string): SymbolLook => {
  * - 停止は目標ステップまで定速のまま進んで励磁保持（滑り 0〜4 コマ + 整列で最大 119 ステップ
  *   ≒ 186ms。実機の停止許容 190ms と整合）、回転方向へ微バウンドして着地
  * - 初期化・機種切り替え・即入賞（motion = null）は即座に合わせる
- * - WebGL が使えない環境では見える 3 段を文字で出す
  */
-function ReelColumn({ strip, top, motion, lamps = LAMPS_ALL_ON }: ReelColumnProps) {
-  const hostRef = useRef<HTMLDivElement | null>(null);
-  const viewRef = useRef<ReelGlView | null>(null);
-  const [glUnavailable, setGlUnavailable] = useState(false);
-  const frames = strip.length;
+function ReelDriver({ view, reel, frames, top, motion, lamps }: ReelDriverProps) {
   const spec = useMemo(() => motorSpec(frames), [frames]);
-  const spinning = motion !== null && motion.targetStep === null;
 
   useEffect(() => {
-    const host = hostRef.current;
-    if (!host) return;
-    let view: ReelGlView;
-    try {
-      view = createReelGlView(host, { lookOf: symbolLook });
-    } catch (error) {
-      console.warn('WebGL reel unavailable; falling back to text', error);
-      setGlUnavailable(true);
-      return;
-    }
-    viewRef.current = view;
-    return () => {
-      view.dispose();
-      viewRef.current = null;
-    };
-  }, []);
+    view?.setReelLamps(reel, lamps);
+  }, [view, reel, lamps]);
 
   useEffect(() => {
-    viewRef.current?.setStrip(strip);
-  }, [strip]);
-
-  useEffect(() => {
-    viewRef.current?.setLamps(lamps);
-  }, [lamps]);
-
-  useEffect(() => {
-    const apply = (p: number) => viewRef.current?.setKoma(p);
+    if (!view) return;
+    const apply = (p: number) => view.setKoma(reel, p);
     let raf = 0;
 
     // 回転を経ない配置
@@ -291,24 +269,9 @@ function ReelColumn({ strip, top, motion, lamps = LAMPS_ALL_ON }: ReelColumnProp
       window.clearTimeout(fallback);
       finish();
     };
-  }, [motion, top, strip, frames, spec]);
+  }, [view, reel, motion, top, spec]);
 
-  return (
-    <div className={`reel ${spinning ? 'reel-spinning' : ''}`} ref={hostRef}>
-      {glUnavailable && (
-        <div className="reel-fallback" aria-hidden="true">
-          {[2, 1, 0].map((row) => {
-            const symbol = strip[(top + row) % frames]!;
-            return (
-              <span key={row} className={`reel-fallback-cell ${SYMBOL_VIEW[symbol]?.className ?? ''}`}>
-                {SYMBOL_VIEW[symbol]?.text ?? symbol}
-              </span>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
+  return null;
 }
 
 export function App() {
@@ -384,6 +347,56 @@ export function App() {
     (v): v is 'random' | number => v === 'random' || (Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 6),
   );
   const [tab, setTab] = useState<TabId>(loadTab);
+
+  /**
+   * 筐体の立体表示（cabinet-gl.ts）。操作の受け口は DOM のボタンのままで、透明にしたボタンを
+   * 立体のボタンが映る位置へビューが重ねる。WebGL が使えない環境では従来の平面表示にする
+   */
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const anchorsRef = useRef<Partial<Record<ControlId, HTMLElement>>>({});
+  const [cabinetView, setCabinetView] = useState<CabinetView | null>(null);
+  const cabinetViewRef = useRef<CabinetView | null>(null);
+  cabinetViewRef.current = cabinetView;
+  const [glUnavailable, setGlUnavailable] = useState(false);
+  const anchorRef = useCallback(
+    (id: ControlId) => (element: HTMLElement | null) => {
+      if (element) anchorsRef.current[id] = element;
+      else delete anchorsRef.current[id];
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const host = stageRef.current;
+    if (!host) return;
+    let view: CabinetView;
+    try {
+      view = createCabinetView(host, { lookOf: symbolLook, panelImage: PANEL_IMAGE, anchors: anchorsRef.current });
+    } catch (error) {
+      console.warn('WebGL cabinet unavailable; falling back to the flat layout', error);
+      setGlUnavailable(true);
+      return;
+    }
+    setCabinetView(view);
+    // 筐体は画面の高さいっぱいに作るので、上に機種選択の行がある分だけ操作部が画面の下へはみ出す。
+    // 開いた直後に 1 回だけ、操作部の下端が見える位置まで送る
+    // （読み込み直後はブラウザがスクロール位置を復元して上書きするので、少し待ってから）
+    const scrollTimer = window.setTimeout(() => {
+      const crop = host.parentElement;
+      if (crop && crop.getBoundingClientRect().bottom > window.innerHeight) {
+        crop.scrollIntoView({ block: 'end' });
+      }
+    }, 300);
+    return () => {
+      window.clearTimeout(scrollTimer);
+      view.dispose();
+      setCabinetView(null);
+    };
+  }, []);
+
+  useEffect(() => {
+    cabinetView?.setStrips(machine.strips);
+  }, [cabinetView, machine]);
 
   const selectTab = useCallback((next: TabId) => {
     setTab(next);
@@ -577,6 +590,7 @@ export function App() {
     if (phaseRef.current !== 'ready' || betDoneRef.current) return;
     if (engineRef.current.pendingRebet) return; // 再遊技は自動ベット
     playSfx('bet');
+    cabinetViewRef.current?.press('bet');
     setBetDone(true);
   }, [playSfx]);
 
@@ -592,6 +606,7 @@ export function App() {
       return;
     }
     if (sel !== '') setForceSel('');
+    cabinetViewRef.current?.press('lever');
     sessionRef.current = session;
     const waitMs = Math.max(0, WAIT_MS - (performance.now() - lastSpinStartRef.current));
     // ハナビ式「遅れ」演出: ボーナス（SB 以外）かレア役（目押し必須の小役）の成立時、
@@ -760,6 +775,7 @@ export function App() {
       const now = performance.now();
       // 定速到達前はボタン未点灯（実機のボタン有効化）。押しても何も起きない
       if (!isArmed(now - view.motion.startAt)) return;
+      cabinetViewRef.current?.press(`stop${reel}` as ControlId);
       const spec = motorSpec(machineRef.current.frames);
       // 押下時刻の量子化: 押下ステップから次に基準段（下段）へ整列するコマ = 押下位置
       // （ここから前進 0〜4 コマに滑る）。描画の状態ではなく軌道の式から直接求める
@@ -938,6 +954,20 @@ export function App() {
   const lampRainbow = subFxOn && subView.zone?.rainbow === true;
   const cabinetLamps = statusLamps({ phase, betDone, pendingRebet: engine.pendingRebet, bet: machine.bet });
 
+  // 筐体ビューへ表示内容を渡す（毎レンダリング。ビュー側は次の 1 フレームにまとめて描く）
+  useEffect(() => {
+    cabinetView?.setState({
+      credit,
+      win: winShown,
+      lamps: cabinetLamps,
+      notice: lampOn ? (lampRainbow ? 'rainbow' : 'on') : 'off',
+      betLit: phase === 'ready' && !betDone && !engine.pendingRebet,
+      leverLit: cabinetLamps.start,
+      stopLit: reels.map((reel) => phase === 'spinning' && armed && !reel.stopped),
+      flash: flashOn,
+    });
+  });
+
   const statusChips: string[] = [];
   if (engine.base.type === 'bonus') {
     const run = engine.base.run;
@@ -1020,17 +1050,17 @@ export function App() {
         )}
       </div>
 
-      <div className="cabinet">
+      <div className={`cabinet ${glUnavailable ? '' : 'cabinet-gl'}`}>
         {flashKey > 0 && <div key={flashKey} className="bonus-flash" aria-hidden />}
         {subFxOn && subView.cutin && (
           <div key={subView.cutin.key} className="cutin" data-testid="cutin" aria-hidden>
             {subView.cutin.text}
           </div>
         )}
-        {PANEL_IMAGE && <img className="panel-art" src={PANEL_IMAGE} alt="" />}
+        {PANEL_IMAGE && glUnavailable && <img className="panel-art" src={PANEL_IMAGE} alt="" />}
         <div className="lamp-row">
           <span
-            className={`notice-lamp ${lampOn ? 'lamp-on' : ''} ${lampRainbow ? 'lamp-rainbow' : ''}`}
+            className={`notice-lamp ${lampOn ? 'lamp-on' : ''} ${lampRainbow ? 'lamp-rainbow' : ''} ${glUnavailable ? '' : 'gl-mirrored'}`}
             data-testid="notice-lamp"
             title="告知ランプ"
           />
@@ -1090,17 +1120,45 @@ export function App() {
             ナビ: 🦁 {['左', '中', '右'][navDisplay.correctFirst]}から狩れ！
           </div>
         )}
-        <div className="reels">
-          {machine.strips.map((strip, reel) => (
-            <ReelColumn
-              key={reel}
-              strip={strip}
-              top={reels[reel]!.top}
-              motion={reels[reel]!.motion}
-              lamps={reelLamps[reel] ?? LAMPS_ALL_ON}
-            />
-          ))}
-        </div>
+        {/* 筐体。WebGL が使えるときは立体で描き、下の DOM（ランプ・ボタン・カウンター）は
+            操作の受け口と読み上げ用に透明のまま重ねる。使えないときは DOM をそのまま見せる */}
+        <div
+          className="cabinet-crop"
+          style={{ '--cab-view-w': VIEW_W, '--cab-view-h': VIEW_H, '--cab-play-h': PLAY_H } as CSSProperties}
+        >
+        <div
+          className={`cabinet-stage ${glUnavailable ? 'cabinet-stage-flat' : 'cabinet-stage-gl'}`}
+          ref={stageRef}
+        >
+        {machine.strips.map((strip, reel) => (
+          <ReelDriver
+            key={reel}
+            view={cabinetView}
+            reel={reel}
+            frames={strip.length}
+            top={reels[reel]!.top}
+            motion={reels[reel]!.motion}
+            lamps={reelLamps[reel] ?? LAMPS_ALL_ON}
+          />
+        ))}
+        {glUnavailable && (
+          <div className="reels">
+            {machine.strips.map((strip, reel) => (
+              <div key={reel} className="reel">
+                <div className="reel-fallback" aria-hidden="true">
+                  {[2, 1, 0].map((row) => {
+                    const symbol = strip[(reels[reel]!.top + row) % strip.length]!;
+                    return (
+                      <span key={row} className={`reel-fallback-cell ${SYMBOL_VIEW[symbol]?.className ?? ''}`}>
+                        {SYMBOL_VIEW[symbol]?.text ?? symbol}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* 状態ランプ: 投入 → BET → スタート点滅 → 回転中は消灯（cabinet-fx.statusLamps） */}
         <div className="status-lamps" data-testid="status-lamps" aria-hidden>
@@ -1121,6 +1179,7 @@ export function App() {
         <div className="controls">
           <button
             className="bet-btn"
+            ref={anchorRef('bet')}
             onClick={pressBet}
             disabled={phase !== 'ready' || betDone || engine.pendingRebet}
             data-testid="bet"
@@ -1130,6 +1189,7 @@ export function App() {
           </button>
           <button
             className="lever"
+            ref={anchorRef('lever')}
             onClick={pullLever}
             disabled={phase !== 'ready'}
             data-testid="lever"
@@ -1140,6 +1200,7 @@ export function App() {
             <button
               key={reel}
               className="stop-btn"
+              ref={anchorRef(`stop${reel}` as ControlId)}
               onClick={() => stopReel(reel)}
               disabled={phase !== 'spinning' || !armed || reels[reel]!.stopped}
               data-testid={`stop-${reel}`}
@@ -1158,6 +1219,8 @@ export function App() {
             <span className="counter-label">WIN</span>
             <span className="counter-value win-value" data-testid="win">{winShown}</span>
           </div>
+        </div>
+        </div>
         </div>
 
         {lastEvent && lastEvent.wins.length > 0 && (

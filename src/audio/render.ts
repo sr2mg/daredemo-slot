@@ -6,6 +6,8 @@ import { arrangePiece } from './opll-arrange.js';
 import type { SfxDef } from './opll-core.js';
 import { mixCacheSuffix } from './stage.js';
 import type { BgmMix } from './stage.js';
+import { renderSynthBgm, renderSynthBgmSync } from './synth-arrange.js';
+import type { SynthDrumProvider } from './synth-drums.js';
 
 export type { BgmMix } from './stage.js';
 
@@ -26,12 +28,17 @@ export const isPcmBgm = (def: ComposedBgmDef): def is PcmBgmDef =>
 export interface BgmPcmRenderer {
   idFor(options: ComposeOptions): string;
   render(piece: Piece, options: ComposeOptions, mix?: BgmMix): Promise<ComposedBgmDef>;
+  /** Phase 2: synth の hybrid/sample ドラムモード用の SF2 ドラム供給口(任意)。 */
+  synthDrumProvider?: SynthDrumProvider | null;
+  /** SoundFont 本体が利用可能か(省略時は true)。WAV ドラムのみ読込済みのときに false を立てる。 */
+  pcmReady?: boolean;
 }
 
 /**
  * 保存曲の音源指定を、既存プレイヤーが扱えるOPLL列またはPCMへ変換する単一入口。
  * soundChip='pcm'(作曲対象がPCM)の曲は、SoundFont環境が無い文脈(ゲーム本体)では
  * OPLL編曲へ品位よく劣化させる。スタジオではpcmRendererオーバーライドが優先される。
+ * soundChip='synth'はSF2不要の内蔵VA/FMシンセなのでゲーム本体でもそのまま鳴る。
  */
 export function arrangeComposedBgm(piece: Piece, options: ComposeOptions, mix?: BgmMix): ComposedBgmDef {
   if (options.soundChip === 'nes2a03') {
@@ -44,6 +51,9 @@ export function arrangeComposedBgm(piece: Piece, options: ComposeOptions, mix?: 
       loopEnd: beatToSeconds(tempo, piece.beats),
     };
   }
+  if (options.soundChip === 'synth') {
+    return renderSynthBgmSync(piece, options.synthVoices, mix);
+  }
   return arrangePiece(piece, options.styleId, options.voices, options.opllUserPatch, mix);
 }
 
@@ -52,8 +62,13 @@ export function bgmRendererFor(
   options: ComposeOptions,
   pcmRenderer: BgmPcmRenderer | null,
 ): BgmPcmRenderer | null {
-  return options.soundChip === 'pcm' ? pcmRenderer : null;
+  return options.soundChip === 'pcm' && pcmRenderer && pcmRenderer.pcmReady !== false ? pcmRenderer : null;
 }
+
+const synthNeedsDrumProvider = (options: ComposeOptions): boolean => (
+  options.soundChip === 'synth'
+  && (options.synthVoices?.drumMode === 'hybrid' || options.synthVoices?.drumMode === 'sample')
+);
 
 /**
  * BGMキャッシュのキー。曲の保存単位(ComposeOptionsのJSON)に、外部レンダラ使用時は
@@ -67,15 +82,19 @@ export function bgmCacheKey(
   mix?: BgmMix,
 ): string {
   const renderer = bgmRendererFor(options, pcmRenderer);
-  const base = renderer ? `${JSON.stringify(options)}|${renderer.idFor(options)}` : JSON.stringify(options);
+  let base = renderer ? `${JSON.stringify(options)}|${renderer.idFor(options)}` : JSON.stringify(options);
+  if (synthNeedsDrumProvider(options)) {
+    const drumId = pcmRenderer?.synthDrumProvider?.id ?? 'fallback';
+    base = `${base}|drum:${drumId}`;
+  }
   // 試聴用のミュートは別波形。ミュート無しは接尾辞が空なので従来キーと同一。
   return base + mixCacheSuffix(mix);
 }
 
 /**
- * 3バックエンド（OPLL / 2A03 / PCM）を1箇所で解決する非同期の単一入口。
+ * 4バックエンド（OPLL / 2A03 / PCM / 内蔵シンセ）を1箇所で解決する非同期の単一入口。
  * PCMレンダラが未指定・未ロードの曲は arrangeComposedBgm の劣化経路
- * （pcm→OPLL、nes2a03→内蔵APU）へ落ちる。
+ * （pcm→OPLL、nes2a03→内蔵APU、synth→内蔵シンセドラム）へ落ちる。
  */
 export async function renderComposedBgm(
   piece: Piece,
@@ -86,6 +105,13 @@ export async function renderComposedBgm(
 ): Promise<ComposedBgmDef> {
   const renderer = bgmRendererFor(options, pcmRenderer);
   if (renderer) return renderer.render(piece, options, mix);
+  if (options.soundChip === 'synth') {
+    return renderSynthBgm(piece, options.synthVoices, {
+      onProgress,
+      mix,
+      drumProvider: pcmRenderer?.synthDrumProvider ?? null,
+    });
+  }
   // 2A03はサンプル合成が重い(曲丸ごと同期でレンダリングするとメインスレッドが
   // 数百ms〜秒単位止まる)ため、非同期経路ではチャンク合成を使う。
   if (options.soundChip === 'nes2a03') {

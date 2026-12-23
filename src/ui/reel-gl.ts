@@ -1,19 +1,21 @@
 /**
- * リール 1 本の WebGL 描画（three.js）。
+ * リール 1 本のドラム（three.js）。筐体シーン（cabinet-gl.ts）が 3 本並べて描く。
  *
- * 構造は CSS 3D 版と同じで、動きの状態をここには持たない:
+ * 動きの状態をここには持たない:
  * - 親（App の ReelColumn）がモーターモデル（reel-motor.ts）の軌道を毎フレーム標本化し、
  *   コマ位置を setKoma() で渡す。このモジュールは「そのコマ位置の見た目」を描くだけ。
  * - 停止音や精算のタイミングは App 側の arrivalAt 計算に依存し、描画は関与しない。
  *
  * 見た目のモデル:
  * - リール帯は正 n 角柱（n = コマ数）。各面が 1 コマで、図柄アトラス（印刷層）を貼る。
- *   1 コマの高さを 1 単位とし、カメラは CSS 版の perspective と同じ距離（24 コマ）に置く。
+ *   1 コマの高さを 1 単位とする（筐体シーン全体の長さの単位もこれに合わせる）。
  * - バックライトは実機どおりリール基体に固定された上・中・下段の 3 灯。円筒の内側に点光源として
  *   置き（帯と一緒には回らない）、帯の裏面に届く光量をフラグメントごとに距離とコサインで計算し、
  *   反射凹部の仕切りで段の外へ漏れないよう窓関数を掛ける。半透明の帯はその光を
- *   「紙の弱い拡散透過 + 透光性カラーインクの色付き透過」として前面へ通す。
- *   emissive マップ + UnrealBloomPass は試算の段階で見送った（PR 本文に理由を記す）。
+ *   「紙の拡散透過 + 透光性カラーインクの色付き透過」として前面へ通す。
+ * - 明るさの主役は透過光。前面からの室内光は庇の奥なので弱く、灯の正面が白飛びするほど明るく、
+ *   段の外と帯の端へ向かって落ちる。値は線形の光量（1 を超える）で出し、白飛びとにじみは
+ *   筐体シーンの後段（ブルームとトーンマッピング）に任せる。
  * - 段ごとの光量は setLamps() で外から変えられる（入賞ライン強調などの演出口）。
  */
 import {
@@ -23,20 +25,17 @@ import {
   ClampToEdgeWrapping,
   LinearFilter,
   LinearMipmapLinearFilter,
+  Color,
+  Group,
   Mesh,
-  NoColorSpace,
-  PerspectiveCamera,
-  Scene,
   ShaderMaterial,
+  SRGBColorSpace,
   Vector3,
-  WebGLRenderer,
 } from 'three';
 import { SYMBOL_IMAGES } from './symbol-assets.js';
 
 /** 画面に見える段数（上・中・下） */
 export const VISIBLE_ROWS = 3;
-/** カメラから円筒軸までの距離 [コマ]。CSS 版の perspective: calc(var(--cell-h) * 24) と同じ */
-export const CAMERA_DISTANCE = 24;
 /** 3 灯の深さ: 帯の内面からどれだけ奥に光源を置くか [コマ] */
 export const LAMP_DEPTH = 1.2;
 /** 点光源の減衰の基準距離 [コマ]（強度 ∝ 1 / (1 + (d / range)^2)） */
@@ -206,11 +205,6 @@ export function buildDrumGeometryData(
   return { positions, normals, uvs, transmission, indices };
 }
 
-/** 窓の中心（z = 0 平面）に 3 段がちょうど収まる垂直視野角 [deg] */
-export function cameraFovDeg(): number {
-  return (2 * Math.atan(VISIBLE_ROWS / 2 / CAMERA_DISTANCE) * 180) / Math.PI;
-}
-
 /** 段 k（0 = 上）の灯の位置。帯の内面から LAMP_DEPTH だけ奥、段の中心の高さ */
 export function lampPosition(row: number, frames: number): Vector3 {
   const y = (1 - row) * Math.cos(Math.PI / frames); // 隣接面の中心高さ（= cos(π/n)）
@@ -225,9 +219,63 @@ export function lampPowerForUnitExposure(): number {
 // ---------------------------------------------------------------------------
 // 図柄アトラス（印刷層）。同じ図柄集合の 3 リールで 1 枚を共有する。
 
-/** 面の中で画像が占める割合（CSS 版の .symbol-stack 94% 幅・contain と同じ） */
-const SYMBOL_FIT_W = 0.94;
-const SYMBOL_FIT_H = 0.93;
+/**
+ * 面の中で図柄の絵（透明の余白を除いた範囲）が占める割合の上限。
+ * 実機の図柄はコマの高さをほぼ使い切り、上下の図柄と接するほど大きい。余白が広いと「白い札に貼った絵」に見える
+ */
+export const SYMBOL_FIT_W = 0.94;
+export const SYMBOL_FIT_H = 0.96;
+
+export interface PixelRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** 不透明な画素（alpha > threshold）を囲む矩形。1 つも無ければ null */
+export function opaqueBounds(
+  alphaOf: (x: number, y: number) => number,
+  width: number,
+  height: number,
+  threshold = 8,
+): PixelRect | null {
+  let x0 = width;
+  let y0 = height;
+  let x1 = -1;
+  let y1 = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (alphaOf(x, y) <= threshold) continue;
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+    }
+  }
+  return x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+}
+
+/** 絵の範囲 source を、セルの中央へ縦横比を保って最大に収めたときの描画先 */
+export function fitSymbolRect(source: PixelRect, cellW = ATLAS_CELL_W, cellH = ATLAS_CELL_H): PixelRect {
+  const scale = Math.min((cellW * SYMBOL_FIT_W) / source.w, (cellH * SYMBOL_FIT_H) / source.h);
+  const w = source.w * scale;
+  const h = source.h * scale;
+  return { x: (cellW - w) / 2, y: (cellH - h) / 2, w, h };
+}
+
+/** 画像の不透明範囲。読めない環境（2D キャンバスが無いなど）では画像全体 */
+function imageOpaqueBounds(img: HTMLImageElement): PixelRect {
+  const whole = { x: 0, y: 0, w: img.width, h: img.height };
+  const probe = document.createElement('canvas');
+  probe.width = img.width;
+  probe.height = img.height;
+  const ctx = probe.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return whole;
+  ctx.drawImage(img, 0, 0);
+  const data = ctx.getImageData(0, 0, img.width, img.height).data;
+  return opaqueBounds((x, y) => data[(y * img.width + x) * 4 + 3]!, img.width, img.height) ?? whole;
+}
 
 interface SymbolAtlas {
   texture: CanvasTexture;
@@ -269,7 +317,7 @@ function getSymbolAtlas(symbols: readonly string[], lookOf: (symbol: string) => 
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('2D canvas unavailable for the symbol atlas');
   const texture = new CanvasTexture(canvas);
-  texture.colorSpace = NoColorSpace; // CSS 合成と同じ表示空間で計算する（シェーダー側で変換しない）
+  texture.colorSpace = SRGBColorSpace; // 標本は線形の値で返る。光量の計算は線形で行う
   texture.wrapS = ClampToEdgeWrapping;
   texture.wrapT = ClampToEdgeWrapping;
   texture.minFilter = LinearMipmapLinearFilter;
@@ -291,12 +339,11 @@ function getSymbolAtlas(symbols: readonly string[], lookOf: (symbol: string) => 
     const img = new Image();
     img.decoding = 'async';
     img.onload = () => {
-      // contain フィット（素材は 640x400 なので実質 94% 幅）
-      const scale = Math.min((ATLAS_CELL_W * SYMBOL_FIT_W) / img.width, (ATLAS_CELL_H * SYMBOL_FIT_H) / img.height);
-      const w = img.width * scale;
-      const h = img.height * scale;
+      // 素材は 640x400 の透明キャンバスの中央に小さく置かれている。余白を除いた絵をコマいっぱいへ収める
+      const source = imageOpaqueBounds(img);
+      const target = fitSymbolRect(source);
       ctx.clearRect(x, y, ATLAS_CELL_W, ATLAS_CELL_H);
-      ctx.drawImage(img, x + (ATLAS_CELL_W - w) / 2, y + (ATLAS_CELL_H - h) / 2, w, h);
+      ctx.drawImage(img, source.x, source.y, source.w, source.h, x + target.x, y + target.y, target.w, target.h);
       texture.needsUpdate = true;
       atlas.listeners.forEach((fn) => fn());
     };
@@ -319,13 +366,17 @@ const VERTEX_SHADER = /* glsl */ `
 attribute float aTransmission;
 varying vec2 vUv;
 varying float vTransmission;
+uniform vec3 uOrigin;
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
+varying float vAcross;
 void main() {
   vUv = uv;
+  vAcross = position.x;
   vTransmission = aTransmission;
   vec4 wp = modelMatrix * vec4(position, 1.0);
-  vWorldPos = wp.xyz;
+  // 灯と庇の計算はドラムの原点からの相対位置で行う（筐体の中でドラムがどこに置かれても同じ見た目）
+  vWorldPos = wp.xyz - uOrigin;
   // 法線は x 成分 0 なので scale.x の影響を受けない
   vWorldNormal = normalize(mat3(modelMatrix) * normal);
   gl_Position = projectionMatrix * viewMatrix * wp;
@@ -341,18 +392,23 @@ uniform vec3 uLampColor;
 uniform float uLampRange;
 uniform vec3 uPaper;
 uniform float uAmbient;
+uniform float uPaperThrough;
 varying vec2 vUv;
 varying float vTransmission;
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
+varying float vAcross;
 
 void main() {
+  // 以下はすべて線形の光量。1 を超えた分は後段のブルームとトーンマッピングが白飛びとにじみにする
   vec4 ink = texture2D(uMap, vUv);
   vec3 albedo = mix(uPaper, ink.rgb, ink.a);
 
   // 前面からの室内光（やや上から）。面の傾きで僅かに陰る
   vec3 roomDir = normalize(vec3(0.0, 0.35, 1.0));
   float room = uAmbient * (0.82 + 0.18 * max(dot(vWorldNormal, roomDir), 0.0));
+  // 窓の奥まった位置にあるので、上は庇の影で深く、下はやや浅く陰る（室内光だけに掛かり、透過光には掛からない）
+  room *= 1.0 - 0.50 * smoothstep(0.75, 1.5, vWorldPos.y) - 0.24 * smoothstep(-0.9, -1.5, vWorldPos.y);
 
   // 背面の 3 灯。帯の内面に届く光 = 強度 × 入射コサイン × 距離減衰 × 反射凹部の窓
   float exposure = 0.0;
@@ -364,75 +420,71 @@ void main() {
     float cavity = 1.0 - smoothstep(0.40, 0.60, abs(vWorldPos.y - uLampPos[k].y));
     exposure += uLampPower[k] * facing * cavity / (1.0 + d2 / (uLampRange * uLampRange));
   }
+  // 帯の両端はリールの枠（フランジ）に掛かり、光が回らない
+  exposure *= 1.0 - 0.55 * smoothstep(0.37, 0.5, abs(vAcross));
 
-  // 透過: 白色拡散インクの紙は弱く暖色に、透光性カラーインクは自分の色で透ける
-  vec3 paperT = vec3(1.0, 0.976, 0.863) * 0.14;
-  float lum = dot(ink.rgb, vec3(0.299, 0.587, 0.114));
-  vec3 inkBoost = clamp(mix(vec3(lum), ink.rgb, 1.12) * 1.04, 0.0, 1.0);
-  vec3 transmitted = mix(paperT, inkBoost * vTransmission, ink.a) * exposure * uLampColor;
+  // 透過: 紙を透った光を、その上のインクが色フィルターとして絞る。白インクは紙とほぼ同じ明るさで、
+  // 色インクは自分の色で透け、黒い縁取りは光を通さない。インクを紙と別の光量で足すと、白い絵柄が紙より暗い灰色になる
+  vec3 paperT = vec3(1.0, 0.98, 0.93) * uPaperThrough;
+  vec3 inkT = paperT * ink.rgb * (0.72 + 0.6 * vTransmission);
+  vec3 transmitted = mix(paperT, inkT, ink.a) * exposure * uLampColor;
 
-  gl_FragColor = vec4(clamp(albedo * room + transmitted, 0.0, 1.0), 1.0);
+  gl_FragColor = vec4(albedo * room + transmitted, 1.0);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
 }
 `;
 
 // ---------------------------------------------------------------------------
-// ビュー
+// ドラム（筐体シーンに置く部品）
 
-export interface ReelGlView {
+export interface ReelDrum {
+  /** シーンに足す入れ物。位置は呼び出し側（筐体）が決める。円筒の軸はこの原点を通る x 軸 */
+  readonly object: Group;
   /** 図柄帯を差し替える（機種切り替え）。コマ数が変われば円筒も作り直す */
   setStrip(strip: readonly string[]): void;
-  /** コマ位置（連続値。基準段 = 下段）を描く */
+  /** コマ位置（連続値。基準段 = 下段）を合わせる */
   setKoma(koma: number): void;
   /** 上・中・下段の光量 */
   setLamps(levels: LampLevels): void;
   dispose(): void;
 }
 
-export interface ReelGlOptions {
+export interface ReelDrumOptions {
   lookOf: (symbol: string) => SymbolLook;
-  /** 端末の devicePixelRatio の上限（既定 3） */
-  maxPixelRatio?: number;
+  /** 帯の幅 [コマ] */
+  width: number;
+  /** 見た目が変わったので描き直してほしいとき（図柄画像の読み込み完了を含む） */
+  onChange: () => void;
 }
 
-/** 紙の地色（CSS 版の .cell 背景 rgba(229,226,217,0.92) を #d7d3c8 に重ねた値） */
-const PAPER = [0.89, 0.878, 0.845] as const;
+/** 紙の地色（sRGB。CSS 版の .cell 背景 rgba(229,226,217,0.92) を #d7d3c8 に重ねた値） */
+const PAPER = new Color().setRGB(0.89, 0.878, 0.845, SRGBColorSpace);
+/** 前面からの室内光が紙に届く量。庇の奥なので弱い（明るさの主役は透過光） */
+export const ROOM_LIGHT = 0.3;
+/** 灯の正面で紙を透る光量。室内光ぶん（紙の地色 × ROOM_LIGHT）と足して、紙がちょうど白（1 前後）になる量。超えると図柄の明部まで飛ぶ */
+export const PAPER_THROUGH = 0.8;
 
 /**
- * host（.reel 要素）に canvas を足し、WebGL で円筒を描くビューを作る。
- * WebGL が使えない環境では WebGLRenderer のコンストラクタが投げるので、呼び出し側で捕まえて代替表示にする。
+ * リール 1 本ぶんのドラムを作る。レンダラーもカメラも持たず、筐体シーン（cabinet-gl.ts）が
+ * 3 本並べて 1 回の描画で描く。
  */
-export function createReelGlView(host: HTMLElement, options: ReelGlOptions): ReelGlView {
-  const canvas = document.createElement('canvas');
-  canvas.className = 'reel-canvas';
-  canvas.setAttribute('aria-hidden', 'true');
-  host.appendChild(canvas);
-
-  let renderer: WebGLRenderer;
-  try {
-    renderer = new WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: 'low-power' });
-  } catch (error) {
-    canvas.remove();
-    throw error;
-  }
-  renderer.setClearColor(0x1b1b1b, 1);
-  const maxPixelRatio = options.maxPixelRatio ?? 3;
-
-  const scene = new Scene();
-  const camera = new PerspectiveCamera(cameraFovDeg(), 1, CAMERA_DISTANCE - 8, CAMERA_DISTANCE + 8);
-  camera.position.set(0, 0, CAMERA_DISTANCE);
-  camera.lookAt(0, 0, 0);
-
+export function createReelDrum(options: ReelDrumOptions): ReelDrum {
+  const object = new Group();
+  const origin = new Vector3();
   const material = new ShaderMaterial({
     vertexShader: VERTEX_SHADER,
     fragmentShader: FRAGMENT_SHADER,
     uniforms: {
       uMap: { value: null },
+      uOrigin: { value: origin },
       uLampPos: { value: [new Vector3(), new Vector3(), new Vector3()] },
       uLampPower: { value: [0, 0, 0] },
-      uLampColor: { value: new Vector3(1, 0.97, 0.86) },
+      uLampColor: { value: new Vector3(1, 0.985, 0.95) },
       uLampRange: { value: LAMP_RANGE },
-      uPaper: { value: new Vector3(...PAPER) },
-      uAmbient: { value: 1.0 },
+      uPaper: { value: new Vector3(PAPER.r, PAPER.g, PAPER.b) },
+      uAmbient: { value: ROOM_LIGHT },
+      uPaperThrough: { value: PAPER_THROUGH },
     },
   });
 
@@ -442,14 +494,10 @@ export function createReelGlView(host: HTMLElement, options: ReelGlOptions): Ree
   let koma = 0;
   let lamps: LampLevels = LAMPS_ALL_ON;
   let disposed = false;
-  let width = 0;
-  let height = 0;
 
-  const render = () => {
-    if (disposed || !mesh || width === 0 || height === 0) return;
-    renderer.render(scene, camera);
+  const onAtlasUpdate = () => {
+    if (!disposed) options.onChange();
   };
-  const onAtlasUpdate = () => render();
 
   const applyLamps = () => {
     const power = lampPowerForUnitExposure();
@@ -462,37 +510,11 @@ export function createReelGlView(host: HTMLElement, options: ReelGlOptions): Ree
   };
 
   const applyKoma = () => {
-    if (!mesh) return;
-    mesh.rotation.x = drumRotation(koma, frames);
+    if (mesh) mesh.rotation.x = drumRotation(koma, frames);
   };
-
-  const applySize = () => {
-    const pixelRatio = Math.min(window.devicePixelRatio || 1, maxPixelRatio);
-    renderer.setPixelRatio(pixelRatio);
-    renderer.setSize(width, height, false);
-    camera.aspect = width / height;
-    camera.updateProjectionMatrix();
-    // 面の幅は窓（z = 0 平面）の幅いっぱい（CSS 版の .cell width: 100% と同じ）
-    if (mesh) mesh.scale.x = VISIBLE_ROWS * camera.aspect;
-  };
-
-  const resizeObserver = new ResizeObserver((entries) => {
-    const rect = entries[0]?.contentRect;
-    if (!rect) return;
-    width = rect.width;
-    height = rect.height;
-    if (width === 0 || height === 0) return;
-    applySize();
-    render();
-  });
-  resizeObserver.observe(host);
-
-  const onContextLost = (event: Event) => event.preventDefault();
-  const onContextRestored = () => render();
-  canvas.addEventListener('webglcontextlost', onContextLost);
-  canvas.addEventListener('webglcontextrestored', onContextRestored);
 
   return {
+    object,
     setStrip(strip) {
       if (disposed) return;
       atlas?.listeners.delete(onAtlasUpdate);
@@ -519,35 +541,32 @@ export function createReelGlView(host: HTMLElement, options: ReelGlOptions): Ree
       } else {
         mesh = new Mesh(geometry, material);
         mesh.frustumCulled = false;
-        scene.add(mesh);
+        mesh.scale.x = options.width;
+        // 灯はドラムの原点からの相対位置で持つ。筐体がドラムを動かしても追従するよう、描く直前に原点を取り直す
+        mesh.onBeforeRender = () => {
+          object.getWorldPosition(origin);
+        };
+        object.add(mesh);
       }
       applyLamps();
       applyKoma();
-      if (width > 0 && height > 0) applySize();
-      render();
+      options.onChange();
     },
     setKoma(next) {
       koma = next;
       applyKoma();
-      render();
+      options.onChange();
     },
     setLamps(levels) {
       lamps = levels;
       applyLamps();
-      render();
+      options.onChange();
     },
     dispose() {
       disposed = true;
-      resizeObserver.disconnect();
-      canvas.removeEventListener('webglcontextlost', onContextLost);
-      canvas.removeEventListener('webglcontextrestored', onContextRestored);
       atlas?.listeners.delete(onAtlasUpdate);
       mesh?.geometry.dispose();
       material.dispose();
-      // StrictMode の二重マウントや機種切替で context を使い切らないよう明示的に手放す
-      renderer.forceContextLoss();
-      renderer.dispose();
-      canvas.remove();
     },
   };
 }

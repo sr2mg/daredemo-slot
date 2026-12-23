@@ -22,6 +22,7 @@ import {
   STYLES,
   YO_SCALE,
   chordName,
+  kitUsesHat,
   progressionsForTonality,
 } from '../src/core/music/theory.js';
 
@@ -111,12 +112,22 @@ describe('理論データ', () => {
           ).toBe(true);
         }
       }
-      // バックビート契約: 強度1のスネア位置はAとBで一致し、毎小節2・4拍を含む。
-      expect(fullOnsets(kit.sectionB.snare), `${style.id}/backbeat`).toEqual(fullOnsets(kit.snare));
+      // 主打骨格契約: 強度1のスネア位置はAとBで一致する。ドラムセット編成(ハットあり)は毎小節2・4拍、
+      // 太鼓・シンバルの行進編成(ハットなし)は毎小節の各拍8分裏を保つ。
+      expect(fullOnsets(kit.sectionB.snare), `${style.id}/snare骨格`).toEqual(fullOnsets(kit.snare));
       for (const barStart of [0, 16]) {
-        expect(fullOnsets(kit.snare), `${style.id}/2・4拍`).toEqual(
-          expect.arrayContaining([barStart + 4, barStart + 12]),
-        );
+        if (kitUsesHat(kit)) {
+          expect(fullOnsets(kit.snare), `${style.id}/2・4拍`).toEqual(
+            expect.arrayContaining([barStart + 4, barStart + 12]),
+          );
+        } else {
+          expect(fullOnsets(kit.snare), `${style.id}/裏拍小太鼓`).toEqual(
+            expect.arrayContaining([barStart + 2, barStart + 6, barStart + 10, barStart + 14]),
+          );
+          expect(fullOnsets(kit.kick), `${style.id}/強拍大太鼓`).toEqual(
+            expect.arrayContaining([barStart, barStart + 8]),
+          );
+        }
       }
       expect(
         fold(kit.sectionB.kick).some((level, index) => level !== fold(kit.kick)[index])
@@ -1043,8 +1054,13 @@ describe('compose', () => {
           .filter((event) => event.beat >= piece.loopStartBeat + bar * 4 && event.beat < piece.loopStartBeat + (bar + 1) * 4)
           .map((event) => `${event.inst}:${event.beat - piece.loopStartBeat - bar * 4}`);
       expect(patternAt(8), style.id).not.toEqual(patternAt(0));
-      expect(patternAt(8), `${style.id}/2拍目`).toContain('snare:1');
-      expect(patternAt(8), `${style.id}/4拍目`).toContain('snare:3');
+      if (kitUsesHat(style.percussion)) {
+        expect(patternAt(8), `${style.id}/2拍目`).toContain('snare:1');
+        expect(patternAt(8), `${style.id}/4拍目`).toContain('snare:3');
+      } else {
+        expect(patternAt(8), `${style.id}/1拍裏`).toContain('snare:0.5');
+        expect(patternAt(8), `${style.id}/3拍裏`).toContain('snare:2.5');
+      }
       const finalBeat = piece.loopStartBeat + 15 * 4 + 3;
       expect(piece.drums.filter((event) => event.beat >= finalBeat), `${style.id}/最終拍`).toEqual([]);
     }

@@ -9,6 +9,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ChangeEvent } from 'react';
 import type { BgmPcmRenderer } from '../../audio/render.js';
+import type { SynthDrumProvider } from '../../audio/synth-drums.js';
+import type { ParsedWav, WavDrumSlot } from '../../audio/synth-wav-drums.js';
 import type { LeadColorSlot, PcmPart, PcmPresetRef, PcmVoiceOverride } from '../../audio/pcm-arrange.js';
 import type { ComposeOptions } from '../../core/music/types.js';
 import { loadStored, saveStored } from '../persist.js';
@@ -21,7 +23,7 @@ export const SOURCE_OPTIONS: readonly { id: SoundFontSource; label: string }[] =
   { id: 'picked', label: '保存済みの選択ファイル' },
 ];
 
-const PCM_PARTS: readonly PcmPart[] = ['lead', 'duet', 'counter', 'ostinato', 'backing', 'bass', 'drums'];
+const PCM_PARTS: readonly PcmPart[] = ['lead', 'duet', 'counter', 'ostinato', 'backing', 'stab', 'bass', 'drums'];
 /** 主旋律以外のパート(主旋律は受け渡し色別の3スロットで別枠表示する)。 */
 export const PCM_FIXED_PARTS: readonly PcmPart[] = PCM_PARTS.filter((part) => part !== 'lead');
 const PCM_VOICES_KEY = 'daredemo.pcmVoices.v1';
@@ -77,6 +79,8 @@ export function useSoundFont() {
   const [activeFont, setActiveFont] = useState<ActiveSoundFont | null>(null);
   const [fontStatus, setFontStatus] = useState('');
   const [pcmVoices, setPcmVoices] = useState<PcmVoiceOverride>(loadPcmVoices);
+  const [wavDrums, setWavDrums] = useState<{ id: string; summary: string; provider: SynthDrumProvider } | null>(null);
+  const [wavDrumStatus, setWavDrumStatus] = useState('');
 
   const savePcmVoices = (next: PcmVoiceOverride): void => {
     setPcmVoices(next);
@@ -149,8 +153,49 @@ export function useSoundFont() {
     }
   };
 
+  const pickWavDrums = async (event: ChangeEvent<HTMLInputElement>): Promise<void> => {
+    const files = Array.from(event.target.files ?? []);
+    if (files.length === 0) return;
+    setWavDrumStatus('WAV ワンショットを読み込み中…');
+    try {
+      const { createWavDrumProvider, inferWavDrumSlot, parseWav } = await import('../../audio/synth-wav-drums.js');
+      const samples: Partial<Record<WavDrumSlot, ParsedWav>> = {};
+      const matched: string[] = [];
+      for (const file of files) {
+        const slot = inferWavDrumSlot(file.name);
+        if (!slot) continue;
+        samples[slot] = parseWav(await file.arrayBuffer());
+        matched.push(`${slot}:${file.name}`);
+      }
+      if (matched.length === 0) {
+        setWavDrumStatus('kick/snare/ghost/hat/open/tom/cymbal 等を含む WAV ファイル名が見つかりませんでした');
+        return;
+      }
+      const id = `wav:${matched.sort().join(',')}`;
+      const summary = Object.keys(samples).join(' / ');
+      setWavDrums({ id, summary, provider: createWavDrumProvider(id, samples) });
+      setWavDrumStatus(`WAV ドラム読込済み: ${summary}`);
+    } catch (e) {
+      setWavDrumStatus(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const clearWavDrums = (): void => {
+    setWavDrums(null);
+    setWavDrumStatus('');
+  };
+
   const pcmRenderer = useMemo<BgmPcmRenderer | null>(() => {
-    if (!activeFont) return null;
+    if (!activeFont && !wavDrums) return null;
+    if (!activeFont && wavDrums) {
+      return {
+        idFor: () => 'wav-only-no-sf2',
+        render: async () => { throw new Error('SoundFont が未読み込みです'); },
+        synthDrumProvider: wavDrums.provider,
+        pcmReady: false,
+      };
+    }
+    const loadedFont = activeFont!;
     // 選択フォントが同梱GM以外なら、無いプリセットを同梱GeneralUser GSで補完する
     // (ワークステーション時代の「足りない音は隣のモジュール」のWeb版)。
     const complement = fontSource !== 'bundled';
@@ -161,8 +206,33 @@ export function useSoundFont() {
     // キャッシュキー要因はフォント・補完・実効音色。実効音色で組むことで、焼き込み
     // 済みの曲のキャッシュをグローバル設定の変更で無駄に割らない。試聴用のミュートは
     // 呼び出し側(bgmCacheKey)がキーへ足す。
+    const sf2DrumId = `sf2-drum:${loadedFont.id}${complement ? '+gu-gs' : ''}`;
+    const sf2DrumProvider: SynthDrumProvider = {
+      id: sf2DrumId,
+      render: async (events, toSec, sampleRate, totalSec, kitHint = 0) => {
+        const [{ createSf2DrumProvider }, { loadSf2Stack }] = await Promise.all([
+          import('../../audio/synth-sf2-drums.js'),
+          import('../../audio/sf2-lazy.js'),
+        ]);
+        const provider = createSf2DrumProvider(
+          sf2DrumId,
+          async (kitProgram) => {
+            const refs = [{ bank: 128, program: kitProgram }];
+            if (!complement) return loadSf2Stack([loadedFont.font], refs);
+            try {
+              const store = await import('../soundfont-store.js');
+              const bundled = await store.loadSoundFont('bundled');
+              return loadSf2Stack([loadedFont.font, bundled.font], refs);
+            } catch {
+              return loadSf2Stack([loadedFont.font], refs);
+            }
+          },
+        );
+        return provider.render(events, toSec, sampleRate, totalSec, kitHint);
+      },
+    };
     return {
-      idFor: (options) => `sf2:${activeFont.id}${complement ? '+gu-gs' : ''}:${JSON.stringify(voicesFor(options))}`,
+      idFor: (options) => `sf2:${loadedFont.id}${complement ? '+gu-gs' : ''}:${JSON.stringify(voicesFor(options))}`,
       render: async (piece, options, mix) => {
         const voices = voicesFor(options);
         const [{ pcmPresetRefs, renderSf2Bgm }, { loadSf2Stack }] = await Promise.all([
@@ -173,7 +243,7 @@ export function useSoundFont() {
         const refs = pcmPresetRefs(piece, voices);
         const renderWith = async (stack: readonly LazySf2[]) =>
           renderSf2Bgm(piece, await loadSf2Stack(stack, refs), voices, undefined, mix);
-        if (!complement) return renderWith([activeFont.font]);
+        if (!complement) return renderWith([loadedFont.font]);
         let bundled: ActiveSoundFont;
         try {
           const store = await import('../soundfont-store.js');
@@ -181,12 +251,14 @@ export function useSoundFont() {
         } catch {
           // 補完フォントが取れない(オフライン等)場合は選択フォント単独で劣化継続。
           // キー(+gu-gs)が表す構成と波形が一致しないため、キャッシュには残させない。
-          return { ...await renderWith([activeFont.font]), transient: true };
+          return { ...await renderWith([loadedFont.font]), transient: true };
         }
-        return renderWith([activeFont.font, bundled.font]);
+        return renderWith([loadedFont.font, bundled.font]);
       },
+      // Phase 2: WAV ワンショットが選ばれていればそちらを優先し、無ければ SF2 ドラムを使用。
+      synthDrumProvider: wavDrums?.provider ?? sf2DrumProvider,
     };
-  }, [activeFont, fontSource, pcmVoices]);
+  }, [activeFont, fontSource, pcmVoices, wavDrums]);
 
   // 読み込んだフォントの実プリセット一覧(バンク・番号順)。GSバリエーション音色もここに出る。
   const presetOptions = useMemo(() => {
@@ -202,6 +274,7 @@ export function useSoundFont() {
   return {
     pcmNeeded, onPcmNeededChange, fontSource, selectSource, pickFile, fontStatus, fontReady: activeFont !== null,
     pcmVoices, updatePcmVoice, updateLeadColorVoice, pcmRenderer, presetOptions,
+    wavDrums, wavDrumStatus, pickWavDrums, clearWavDrums,
   };
 }
 

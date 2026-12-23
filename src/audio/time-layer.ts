@@ -50,6 +50,7 @@ export const ROLE_DELAY_SEND: Record<StageRole, number> = {
   counter: 0.12,
   ostinato: 0,
   backing: 0,
+  stab: 0.28,
   bass: 0,
   drums: 0,
 };

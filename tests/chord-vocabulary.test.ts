@@ -228,6 +228,12 @@ describe('5音の和音(9th/11th/13th)の導出', () => {
     expect(chordOriginsFor('II9sus4', 'minor')!.secondaryDominantOf).toBe(7);
     expect(chordOriginsFor('vi7add11', 'minor')!.secondaryDominantOf).toBeNull();
     expect(chordOriginsFor('III7', 'major')!.secondaryDominantOf).toBe(9);
+    // II7(V/V): 長短両調で属和音 V(root=7) への二次ドミナントとして導出され、長調ではリディアに含まれる。
+    expect([...CHORDS.II7!.tones]).toEqual([2, 6, 9, 0]);
+    expect(harmonicFunctionForToken('II7')).toBe('dominant');
+    expect(chordOriginsFor('II7', 'major')!.secondaryDominantOf).toBe(7);
+    expect(chordOriginsFor('II7', 'major')!.modes).toContain('lydian');
+    expect(chordOriginsFor('II7', 'minor')!.secondaryDominantOf).toBe(7);
   });
 });
 

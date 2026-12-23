@@ -37,8 +37,8 @@ export function offbeatBackingRiff(
   const section = arrangementSectionFor(piece, chord.beat);
   const chordThin = chord.beat < piece.loopStartBeat || section.backingDensity === 'sparse';
   // テクスチャ・伴奏型の区間: sustain は和音頭の 1 打だけ、beat は和音内の各拍頭、stab は格子の
-  // 各ステップで下声部を刻む。
-  if (chord.beat >= piece.loopStartBeat && section.backingRhythm !== 'normal') {
+  // 各ステップで下声部を刻む。offbeat は通常の裏打ち骨格へそのまま流す。
+  if (chord.beat >= piece.loopStartBeat && section.backingRhythm !== 'normal' && section.backingRhythm !== 'offbeat') {
     const textureGrid = gridAtBeat(piece.songPlan.form, piece.loopStartBeat, chord.beat);
     if (section.backingRhythm === 'sustain') return [{ beat: chord.beat, slot: 'lower', thin: false }];
     if (section.backingRhythm === 'beat') {

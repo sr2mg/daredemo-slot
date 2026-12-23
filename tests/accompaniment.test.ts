@@ -51,12 +51,16 @@ const acoustic: ComposeOptions = {
 };
 
 describe('様式の伴奏候補', () => {
-  it('候補を宣言しない様式は保続だけで、分散和音は伴奏役でない', () => {
+  it('候補を宣言しない様式は保続だけで、分散和音が伴奏役なのはアコースティックのみ', () => {
     for (const style of STYLES) {
-      if (style.id === 'acoustic') continue;
+      if (style.id === 'acoustic' || style.id === 'march' || style.id === 'deepHouse') continue;
       expect(accompanimentCandidates(style.texture), style.id).toEqual(['pad']);
       expect(hasArpeggioAccompaniment(style.texture), style.id).toBe(false);
     }
+    expect(accompanimentCandidates(STYLES.find((style) => style.id === 'march')!.texture)).toEqual(['offbeat']);
+    expect(hasArpeggioAccompaniment(STYLES.find((style) => style.id === 'march')!.texture)).toBe(false);
+    expect(accompanimentCandidates(STYLES.find((style) => style.id === 'deepHouse')!.texture)).toEqual(['pad', 'padAndStab']);
+    expect(hasArpeggioAccompaniment(STYLES.find((style) => style.id === 'deepHouse')!.texture)).toBe(false);
     expect(hasArpeggioAccompaniment(STYLES.find((style) => style.id === 'acoustic')!.texture)).toBe(true);
   });
 

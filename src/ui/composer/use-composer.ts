@@ -188,10 +188,12 @@ export function useComposer({ player, pcmRenderer, pcmVoices, onPcmNeededChange 
     saveBgmVolume(volume);
   }, [player, volume]);
 
-  const viewChip = viewOptions?.soundChip ?? 'opll';
+  const viewNeedsSf2 = viewOptions?.soundChip === 'pcm'
+    || (viewOptions?.soundChip === 'synth'
+      && (viewOptions.synthVoices?.drumMode === 'hybrid' || viewOptions.synthVoices?.drumMode === 'sample'));
   useEffect(() => {
-    onPcmNeededChange?.(viewChip === 'pcm');
-  }, [viewChip, onPcmNeededChange]);
+    onPcmNeededChange?.(viewNeedsSf2);
+  }, [viewNeedsSf2, onPcmNeededChange]);
 
   useEffect(() => {
     saveStored(FORM_KEY, form);
@@ -241,7 +243,11 @@ export function useComposer({ player, pcmRenderer, pcmVoices, onPcmNeededChange 
     try {
       setError(player.enabled ? '' : SOUND_OFF_MESSAGE);
       if (!player.enabled) return;
-      if (opts.soundChip === 'pcm') onPcmNeededChange?.(true);
+      if (opts.soundChip === 'pcm'
+        || (opts.soundChip === 'synth'
+          && (opts.synthVoices?.drumMode === 'hybrid' || opts.synthVoices?.drumMode === 'sample'))) {
+        onPcmNeededChange?.(true);
+      }
       const key = bgmCacheKey(opts, pcmRenderer, settings.mix);
       setProgress(0);
       const def = await renderDef(p, opts, key, settings.mix);

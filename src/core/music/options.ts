@@ -18,7 +18,7 @@ import type { GrooveFeel } from './groove.js';
 import { DEFAULT_MELODIC_LANGUAGE, idiomFor } from './melodic-idiom.js';
 import type { SoundBackendId } from './sound-capabilities.js';
 import { STYLES } from './theory.js';
-import { CURRENT_ENGINE_REV } from './types.js';
+import { CURRENT_ENGINE_REV, PCM_PARTS } from './types.js';
 import { formPresetIdOf, introDefaultFor } from './form.js';
 import { DEFAULT_GROUPING } from './grid.js';
 import type {
@@ -36,6 +36,7 @@ import type {
   NesVoiceOptions,
   OpllUserPatchId,
   PcmVoiceOverride,
+  SynthVoiceOverride,
   TensionPolicy,
   Tonality,
   TupletOverlayChoice,
@@ -71,6 +72,7 @@ export interface ComposeDraft {
   voices: VoiceOverride;
   opllUserPatch: OpllUserPatchId;
   pcmVoices?: PcmVoiceOverride | undefined;
+  synthVoices?: SynthVoiceOverride | undefined;
   nes: NesVoiceOptions;
   compositionStrategy?: CompositionStrategy | undefined;
   /** 区間単位の作り直し(区間 id → 区間ストリームのシード)。空は省く。 */
@@ -111,11 +113,17 @@ export function canonicalForm(
       ? { progressionId: section.progressionId }
       : {}),
     ...(section.keyRoot !== undefined && section.keyRoot !== defaults.keyRoot ? { keyRoot: section.keyRoot } : {}),
+    ...(section.keyRoot === undefined && section.keyOffset !== undefined && section.keyOffset % 12 !== 0
+      ? { keyOffset: ((section.keyOffset % 12) + 12) % 12 }
+      : {}),
     ...(section.tonality !== undefined && section.tonality !== defaults.tonality ? { tonality: section.tonality } : {}),
     ...(section.grouping !== undefined && section.grouping !== DEFAULT_GROUPING ? { grouping: section.grouping } : {}),
     ...(section.tempo !== undefined ? { tempo: section.tempo } : {}),
     ...(section.texture !== undefined && section.texture !== 'normal' ? { texture: section.texture } : {}),
     ...(section.accompaniment !== undefined ? { accompaniment: section.accompaniment } : {}),
+    ...(section.mute && section.mute.length > 0
+      ? { mute: PCM_PARTS.filter((part) => section.mute!.includes(part)) }
+      : {}),
   }));
   return { sections, ending: (form as SongFormSpec).ending };
 }
@@ -145,6 +153,28 @@ export function normalizeComposeOptions(draft: ComposeDraft): ComposeOptions {
     (Object.entries(draft.voices) as [keyof VoiceOverride, number | undefined][])
       .filter(([, voice]) => voice !== undefined),
   ) as VoiceOverride;
+  const cleanedSynthVoices = (() => {
+    const raw = draft.synthVoices;
+    if (!raw) return null;
+    const out: SynthVoiceOverride = {};
+    if (raw.lead !== undefined) out.lead = raw.lead;
+    if (raw.leadColorVoices) {
+      const colors: NonNullable<SynthVoiceOverride['leadColorVoices']> = {};
+      for (const slot of [0, 1, 2] as const) {
+        if (raw.leadColorVoices[slot] !== undefined) colors[slot] = raw.leadColorVoices[slot];
+      }
+      if (Object.keys(colors).length > 0) out.leadColorVoices = colors;
+    }
+    if (raw.duet !== undefined) out.duet = raw.duet;
+    if (raw.counter !== undefined) out.counter = raw.counter;
+    if (raw.ostinato !== undefined) out.ostinato = raw.ostinato;
+    if (raw.backing !== undefined) out.backing = raw.backing;
+    if (raw.stab !== undefined) out.stab = raw.stab;
+    if (raw.bass !== undefined) out.bass = raw.bass;
+    if (raw.drumKit !== undefined) out.drumKit = raw.drumKit;
+    if (raw.drumMode !== undefined && raw.drumMode !== 'synth') out.drumMode = raw.drumMode;
+    return Object.keys(out).length > 0 ? out : null;
+  })();
   return {
     progressionId: draft.progressionId,
     styleId: draft.styleId,
@@ -186,6 +216,9 @@ export function normalizeComposeOptions(draft: ComposeDraft): ComposeOptions {
     // できる保存単位にする)。上書きが無ければ入れず、既存保存曲とキーを共有する。
     ...(draft.soundChip === 'pcm' && draft.pcmVoices && Object.keys(draft.pcmVoices).length > 0
       ? { pcmVoices: draft.pcmVoices }
+      : {}),
+    ...(draft.soundChip === 'synth' && cleanedSynthVoices
+      ? { synthVoices: cleanedSynthVoices }
       : {}),
     ...(draft.soundChip === 'nes2a03' ? { nes: { ...draft.nes } } : {}),
     ...(draft.compositionStrategy ? { compositionStrategy: draft.compositionStrategy } : {}),

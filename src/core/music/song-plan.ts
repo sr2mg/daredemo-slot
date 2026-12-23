@@ -105,10 +105,19 @@ const RNG_SALT = {
  * リテラルに繰り返す（違いは終止音度だけ＝平行ピリオド）。展開と結論だけ型を替え、
  * 「同じ2小節を4回貼らない」多様性は展開(variant+2/3)と結論(variant+1)で担保する。
  */
-function phrasePlanFor(base: RhythmVariant, seed: number, index: number): Pick<
+function phrasePlanFor(base: RhythmVariant, seed: number, index: number, loopFlow = false): Pick<
   SongSectionPlan,
   'rhythmVariant' | 'phraseRhythmVariants' | 'motifSourcePhrases' | 'cadenceDegrees'
 > {
+  if (loopFlow) {
+    // 持続ループ様式: 区間内4フレーズとも提示(2小節モチーフ)を崩さず反復する。
+    return {
+      rhythmVariant: base,
+      phraseRhythmVariants: [base, base, base, base],
+      motifSourcePhrases: [0, 0, 0, 0],
+      cadenceDegrees: [2, 2, 2, 2],
+    };
+  }
   const rng = sectionRng(seed, index, RNG_SALT.phrase);
   const variant = (offset: number): RhythmVariant => ((base + offset) % RHYTHM_FAMILY_COUNT) as RhythmVariant;
   const departureVariant = variant(2 + rng.nextInt(2));
@@ -146,6 +155,7 @@ function motifPlansFor(
   seed: number,
   policy: CompositionPolicy,
   sectionSeeds?: Readonly<Record<string, number>>,
+  loopFlow = false,
 ): SectionMotifPlan[] {
   const themeOrder: string[] = [];
   const occurrences = new Map<string, number>();
@@ -168,7 +178,7 @@ function motifPlansFor(
     occurrences.set(spec.theme, occurrence + 1);
     const base = ((themeIndex + occurrence) % RHYTHM_FAMILY_COUNT) as RhythmVariant;
     let plan: SectionMotifPlan = {
-      ...phrasePlanFor(base, sectionStreamSeed({ seed, sectionSeeds }, spec.id), index),
+      ...phrasePlanFor(base, sectionStreamSeed({ seed, sectionSeeds }, spec.id), index, loopFlow),
       externalMotifPhrases: [],
       motifSourceSection: null,
       motifTransform: 'original',
@@ -235,9 +245,15 @@ function cadenceFor(
   ending: SongFormSpec['ending'],
   phraseFunction: PhraseFunction,
   exitFunction: HarmonicFunction,
+  loopFlow = false,
 ): CadenceType | null {
   if (offsetInSection % 2 === 0) return null;
-  if (isLastBar) return ending === 'loop' ? 'turnaround' : 'closed';
+  if (isLastBar) {
+    if (ending === 'loop') return 'turnaround';
+    if (closesWithCadence(ending)) return 'closed';
+    return null;
+  }
+  if (loopFlow) return null;
   if (isSectionLastBar) return exitFunction === 'dominant' ? 'half' : 'open';
   if (phraseFunction !== 'conclusion') return 'open';
   return exitFunction === 'tonic' ? 'closed' : exitFunction === 'dominant' ? 'half' : 'open';
@@ -248,7 +264,11 @@ function harmonicGoalFor(
   ending: SongFormSpec['ending'],
   phraseFunction: PhraseFunction,
 ): HarmonicGoal {
-  if (isLastBar) return ending === 'loop' ? 'turnaround' : 'resolve';
+  if (isLastBar) {
+    if (ending === 'loop') return 'turnaround';
+    if (closesWithCadence(ending)) return 'resolve';
+    return 'continue';
+  }
   if (phraseFunction === 'statement') return 'establish';
   if (phraseFunction === 'restatement') return 'continue';
   if (phraseFunction === 'departure') return 'depart';
@@ -473,8 +493,10 @@ function introPlanFor(
 /** クライマックス小節: 先頭以外(2区間以下なら全区間)の最大エネルギー区間の中盤。 */
 function climaxBarFor(sections: readonly SongSectionPlan[], seed: number): number {
   const lateClimax = (seed & 1) === 1;
-  // 旋律を持たない区間(ロングトーン・パワーコード)は頂点を置けない。
-  const melodic = (sections.length > 2 ? sections.slice(1) : sections).filter((section) => section.texture === 'normal');
+  // 旋律を持たない区間(ロングトーン・パワーコード・ビート維持・leadミュート)は頂点を置けない。
+  const melodic = (sections.length > 2 ? sections.slice(1) : sections).filter((section) => (
+    section.texture === 'normal' && !section.mute.includes('lead')
+  ));
   const candidates = melodic.length > 0 ? melodic : sections.length > 2 ? sections.slice(1) : sections;
   const peakEnergy = Math.max(...candidates.map((section) => section.energy));
   const peaks = candidates.filter((section) => section.energy === peakEnergy);
@@ -519,10 +541,11 @@ export function createSongPlan(options: CreateSongPlanOptions): SongPlan {
   const presetEnergies = presetId === 'loop16' || presetId === 'arc40'
     ? presetEnergiesFor(count, seed, compositionPolicy)
     : null;
-  const motifPlans = motifPlansFor(form.sections, seed, compositionPolicy, options.sectionSeeds);
+  const loopFlow = style.texture.flow === 'loop';
+  const motifPlans = motifPlansFor(form.sections, seed, compositionPolicy, options.sectionSeeds, loopFlow);
   const sectionProgressions: ProgressionDef[] = [];
   const sections: SongSectionPlan[] = form.sections.map((spec, index) => {
-    const keyRoot = (((spec.keyRoot ?? options.keyRoot) % 12) + 12) % 12;
+    const keyRoot = (((spec.keyRoot ?? (options.keyRoot + (spec.keyOffset ?? 0))) % 12) + 12) % 12;
     const tonality = sectionTonality(spec, { tonality: options.tonality });
     const sectionProgression = sectionProgressionFor(spec, tonality, options);
     sectionProgressions.push(sectionProgression);
@@ -546,6 +569,7 @@ export function createSongPlan(options: CreateSongPlanOptions): SongPlan {
       grouping: spec.grouping ?? DEFAULT_GROUPING,
       texture: spec.texture ?? 'normal',
       accompaniment: spec.accompaniment ?? 'auto',
+      mute: spec.mute ? [...spec.mute] : [],
       ...motifPlans[index]!,
     };
   });
@@ -610,7 +634,7 @@ export function createSongPlan(options: CreateSongPlanOptions): SongPlan {
       entryFunction,
       exitFunction,
       cadence: cadenceFor(
-        offset, isLastBar, offset === section.bars - 1, form.ending, phraseFunction, exitFunction,
+        offset, isLastBar, offset === section.bars - 1, form.ending, phraseFunction, exitFunction, loopFlow,
       ),
       energy: bar === climaxBar ? 5 : Math.max(1, Math.min(4, section.energy + localEnergy - 1)),
     });

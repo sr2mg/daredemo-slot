@@ -37,7 +37,8 @@ export function duetLayerFor(
   const duet: NoteEvent[] = [];
   for (const note of melody) {
     if (note.role === 'ornament' || note.beat < loopStartBeat) continue;
-    if (sectionAt(note.beat).backingDensity !== 'full') continue;
+    const section = sectionAt(note.beat);
+    if (section.backingDensity !== 'full' || section.mutedLayers.includes('duet') || section.mutedLayers.includes('lead')) continue;
     const scale = scaleAtBeat(note.beat);
     if (!scale.includes(note.midi % 12)) continue; // 半音階的な音には連れを付けない
     const below = scaleStepBelow(scaleStepBelow(note.midi, scale), scale);

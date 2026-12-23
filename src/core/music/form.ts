@@ -13,10 +13,12 @@ import { Xoshiro128 } from '../rng.js';
 import { BAR_GROUPING_LABELS, DEFAULT_GROUPING, gridFor, isBarGrouping } from './grid.js';
 import type { GridDef } from './grid.js';
 import { PROGRESSIONS, progressionForTonality } from './theory.js';
+import { PCM_PARTS } from './types.js';
 import type {
   AccompanimentFigure,
   BarGrouping,
   FormPresetId,
+  PcmPart,
   PhraseFunction,
   SectionBars,
   SectionEnergy,
@@ -29,7 +31,7 @@ import type {
   Tonality,
 } from './types.js';
 
-export const FORM_PRESET_IDS: readonly FormPresetId[] = ['loop4', 'loop8', 'loop16', 'arc40', 'song', 'songHemiola'];
+export const FORM_PRESET_IDS: readonly FormPresetId[] = ['loop4', 'loop8', 'loop16', 'arc40', 'march', 'song', 'songHemiola', 'deepHouse'];
 
 /** UI 表示用のプリセット名。用途ラベル(RB/BB/BIG)はクライアント文脈だが、保存曲一覧の既存表記を継ぐ。 */
 export const FORM_PRESET_LABELS: Record<FormPresetId, string> = {
@@ -37,8 +39,10 @@ export const FORM_PRESET_LABELS: Record<FormPresetId, string> = {
   loop8: 'BB風8小節ループ',
   loop16: 'ゲームBGM風16小節',
   arc40: 'OPLL BIG風40小節',
+  march: '行進曲52小節(トリオ転調)',
   song: '歌もの96小節',
   songHemiola: '歌もの96小節(12/8↔6/4)',
+  deepHouse: 'ディープハウス88小節(加減算ループ)',
 };
 
 export const SECTION_ROLES: readonly SectionRole[] = ['hook', 'development', 'relief', 'return', 'finale'];
@@ -58,39 +62,45 @@ export const SECTION_ENERGY_MIN = 1;
 export const SECTION_ENERGY_MAX = 5;
 export const SECTION_ENERGY_CHOICES: readonly SectionEnergy[] = [1, 2, 3, 4, 5];
 
-export const SONG_ENDINGS: readonly SongEnding[] = ['loop', 'final', 'ritardando'];
+export const SONG_ENDINGS: readonly SongEnding[] = ['loop', 'final', 'ritardando', 'fade'];
 
 export const SONG_ENDING_LABELS: Record<SongEnding, string> = {
   loop: 'ループ（最終小節で頭へ渡す）',
   final: '終止（V→I で閉じる）',
   ritardando: '終止＋リタルダンド（最終 2 小節を減速して閉じる）',
+  fade: 'アウトロ（終止和音なしでビートのまま閉じる）',
 };
 
-export const SECTION_TEXTURES: readonly SectionTexture[] = ['normal', 'sustain', 'pulse'];
+export const SECTION_TEXTURES: readonly SectionTexture[] = ['normal', 'sustain', 'pulse', 'groove'];
 
 export const SECTION_TEXTURE_LABELS: Record<SectionTexture, string> = {
   normal: '通常',
   sustain: 'ロングトーン',
   pulse: 'パワーコード連打',
+  groove: 'ビート維持（旋律なし）',
 };
 
 /** 伴奏型(力の弱い順。様式の候補列もこの順で宣言する)。 */
-export const ACCOMPANIMENT_FIGURES: readonly AccompanimentFigure[] = ['pad', 'chords', 'arpeggio8', 'arpeggio16'];
+export const ACCOMPANIMENT_FIGURES: readonly AccompanimentFigure[] = [
+  'pad', 'chords', 'offbeat', 'arpeggio8', 'arpeggio16', 'padAndStab',
+];
 
 export const ACCOMPANIMENT_FIGURE_LABELS: Record<AccompanimentFigure, string> = {
   pad: '保続',
   chords: '和音の拍打ち',
+  offbeat: '和音の裏打ち',
   arpeggio8: '分散和音(8分)',
   arpeggio16: '分散和音(16分)',
+  padAndStab: '保続＋シンコペスタブ',
 };
 
 export function isAccompanimentFigure(value: unknown): value is AccompanimentFigure {
   return typeof value === 'string' && (ACCOMPANIMENT_FIGURES as readonly string[]).includes(value);
 }
 
-/** 終止で閉じる終わり方(final / ritardando)。ループでないことの判定はこれを使う。 */
+/** 終止で閉じる終わり方(final / ritardando)。ループ・フェードアウトでないことの判定はこれを使う。 */
 export function closesWithCadence(ending: SongEnding): boolean {
-  return ending !== 'loop';
+  return ending === 'final' || ending === 'ritardando';
 }
 
 export function isFormPresetId(value: unknown): value is FormPresetId {
@@ -103,7 +113,7 @@ const section = (
   bars: SectionBars,
   energy: SectionSpec['energy'],
   theme: string,
-  rest: Partial<Pick<SectionSpec, 'transform' | 'quote' | 'grouping'>> = {},
+  rest: Partial<Pick<SectionSpec, 'transform' | 'quote' | 'grouping' | 'keyOffset' | 'texture' | 'accompaniment' | 'progressionId' | 'mute'>> = {},
 ): SectionSpec => ({ id, role, bars, energy, theme, ...rest });
 
 /**
@@ -140,10 +150,44 @@ function presetSpec(id: FormPresetId): SongFormSpec {
         ],
         ending: 'loop',
       };
+    case 'march':
+      // 古典行進曲: 第1株(AA') → 第2株(BB') → 下属調(+5半音)のトリオ(T, 木管) → ドッグファイト(D, 4小節助走)
+      // → Grandioso(T', 下属調のまま総奏で帰還し完全終止)。
+      return {
+        sections: [
+          section('A', 'hook', 8, 3, 'A'),
+          section("A'", 'hook', 8, 3, 'A', { transform: 'literal' }),
+          section('B', 'development', 8, 4, 'B'),
+          section("B'", 'development', 8, 4, 'B', { transform: 'literal' }),
+          section('T', 'relief', 8, 2, 'T', { keyOffset: 5 }),
+          section('D', 'development', 4, 4, 'T', { texture: 'pulse', keyOffset: 5 }),
+          section("T'", 'finale', 8, 5, 'T', { transform: 'literal', keyOffset: 5 }),
+        ],
+        ending: 'final',
+      };
     case 'song':
       return songSpec({});
     case 'songHemiola':
       return songSpec({ A: '4x3', S: '4x3', B: '3x4' });
+    case 'deepHouse':
+      // 加減算ループの88小節ディープハウス: ビート+サブベース導入 → ベル追加 → 2和音→8小節ループ展開 → 抜き差し → DJアウトロ。
+      return {
+        sections: [
+          section('I1', 'relief', 4, 1, 'I', { texture: 'groove', progressionId: 'house-vamp', mute: ['backing', 'stab', 'ostinato'] }),
+          section('I2', 'relief', 4, 2, 'I', { texture: 'groove', accompaniment: 'arpeggio8', progressionId: 'house-vamp', mute: ['backing', 'stab'] }),
+          section('A', 'hook', 8, 2, 'A', { progressionId: 'house-vamp', mute: ['stab'] }),
+          section("A'", 'hook', 8, 3, 'A', { transform: 'literal', progressionId: 'house-vamp' }),
+          section('B1', 'development', 8, 4, 'B', { progressionId: 'deep-house-loop' }),
+          section('B2', 'development', 8, 5, 'B', { transform: 'literal', progressionId: 'deep-house-loop' }),
+          section('C1', 'relief', 8, 2, 'C', { texture: 'groove', progressionId: 'house-vamp', mute: ['stab'] }),
+          section('C2', 'relief', 8, 3, 'A', { transform: 'literal', progressionId: 'house-vamp' }),
+          section('B3', 'return', 8, 5, 'B', { transform: 'literal', progressionId: 'deep-house-loop' }),
+          section('B4', 'return', 8, 5, 'B', { transform: 'literal', progressionId: 'deep-house-loop' }),
+          section('O1', 'finale', 8, 2, 'B', { texture: 'groove', progressionId: 'deep-house-loop', mute: ['stab'] }),
+          section('O2', 'finale', 8, 1, 'A', { texture: 'groove', progressionId: 'house-vamp', mute: ['backing', 'stab', 'ostinato'] }),
+        ],
+        ending: 'fade',
+      };
   }
 }
 
@@ -189,10 +233,11 @@ export function formPresetIdOf(ref: SongFormRef): FormPresetId | null {
   return typeof ref === 'string' ? ref : null;
 }
 
-/** イントロ(初回だけの2小節)の既定。短いループは従来どおり無し、それ以外は有り。 */
+/** イントロ(初回だけの2小節)の既定。短いループ・クラブ系・先頭が groove 区間なら無し、それ以外は有り。 */
 export function introDefaultFor(ref: SongFormRef): boolean {
   const preset = formPresetIdOf(ref);
-  return preset !== 'loop4' && preset !== 'loop8';
+  if (preset === 'loop4' || preset === 'loop8' || preset === 'deepHouse') return false;
+  return resolveForm(ref).sections[0]?.texture !== 'groove';
 }
 
 /**
@@ -332,6 +377,12 @@ export function validateForm(form: SongFormSpec, defaults: FormDefaults): FormIs
     if (spec.keyRoot !== undefined && (!Number.isInteger(spec.keyRoot) || spec.keyRoot < 0 || spec.keyRoot > 11)) {
       error(id, `キーは 0〜11 のピッチクラス(${String(spec.keyRoot)})`);
     }
+    if (spec.keyOffset !== undefined && (!Number.isInteger(spec.keyOffset) || spec.keyOffset < 1 || spec.keyOffset > 11)) {
+      error(id, `相対転調(keyOffset)は 1〜11 の半音数(${String(spec.keyOffset)})`);
+    }
+    if (spec.keyRoot !== undefined && spec.keyOffset !== undefined) {
+      error(id, 'キーの絶対指定(keyRoot)と相対転調(keyOffset)は併用できない');
+    }
     if (spec.tonality !== undefined && spec.tonality !== 'major' && spec.tonality !== 'minor') {
       error(id, `調性が不正: ${String(spec.tonality)}`);
     }
@@ -345,14 +396,26 @@ export function validateForm(form: SongFormSpec, defaults: FormDefaults): FormIs
       error(id, `テクスチャが不正: ${String(spec.texture)}`);
     }
     const textureOf = (candidate: SectionSpec): SectionTexture => candidate.texture ?? 'normal';
+    const locksAccompaniment = (texture: SectionTexture): boolean => texture === 'sustain' || texture === 'pulse';
     if (spec.accompaniment !== undefined && !isAccompanimentFigure(spec.accompaniment)) {
       error(id, `伴奏型が不正: ${String(spec.accompaniment)}`);
-    } else if (spec.accompaniment !== undefined && textureOf(spec) !== 'normal') {
-      // テクスチャ区間は伴奏の刻み方をテクスチャが決める(sustain=再打鍵なし、pulse=格子で連打)。
+    } else if (spec.accompaniment !== undefined && locksAccompaniment(textureOf(spec))) {
+      // テクスチャ区間(sustain/pulse)は伴奏の刻み方をテクスチャが決める。groove は伴奏型を選べる。
       error(id, `${SECTION_TEXTURE_LABELS[textureOf(spec)]}の区間に伴奏型は指定できない`);
     }
-    // 先頭区間はイントロが主題を借りる(intro.ts)ので旋律が要る。
-    if (index === 0 && textureOf(spec) !== 'normal') error(id, '先頭区間のテクスチャは通常であること(イントロが主題を借りる)');
+    if (spec.mute !== undefined) {
+      if (!Array.isArray(spec.mute)) {
+        error(id, 'ミュート指定が配列ではない');
+      } else {
+        for (const part of spec.mute) {
+          if (!(PCM_PARTS as readonly string[]).includes(part as PcmPart)) {
+            error(id, `ミュート対象が不正: ${String(part)}`);
+          }
+        }
+      }
+    }
+    // 先頭区間はイントロが主題を借りる(intro.ts)ので通常か groove(イントロ無し既定)を許す。
+    if (index === 0 && locksAccompaniment(textureOf(spec))) error(id, '先頭区間のテクスチャは通常であること(イントロが主題を借りる)');
     const grouping = isBarGrouping(spec.grouping) ? spec.grouping : DEFAULT_GROUPING;
     const groupingOf = (candidate: SectionSpec): string => candidate.grouping ?? DEFAULT_GROUPING;
     const groupingLabel = (value: string): string => (isBarGrouping(value) ? BAR_GROUPING_LABELS[value] : value);
@@ -360,9 +423,9 @@ export function validateForm(form: SongFormSpec, defaults: FormDefaults): FormIs
     // 主題の元は初出区間(song-plan の motifPlansFor と同じ)。直前の同主題区間ではない:
     // 落ちサビ(サビ主題のロングトーン)の後にサビを literal で戻せるのは初出が通常区間だから。
     const themeSource = [...seen.values()].find((candidate) => candidate.theme === spec.theme);
-    // 旋律を休ませる区間(パワーコード連打)は主題から何も借りないので、元区間との長さ・割り方・
-    // テクスチャの整合は要らない(主題 id は「どの主題の上に立つ助走か」の宣言)。
-    const borrowsMelody = textureOf(spec) !== 'pulse';
+    // 旋律を休ませる区間(パワーコード連打・ビート維持)は主題から何も借りないので、元区間との長さ・割り方・
+    // テクスチャの整合は要らない(主題 id は「どの主題の上に立つ助走/抜き差し区間か」の宣言)。
+    const borrowsMelody = textureOf(spec) !== 'pulse' && textureOf(spec) !== 'groove';
     if (themeSource && borrowsMelody && themeSource.bars !== spec.bars) {
       error(id, `主題「${spec.theme}」の元区間「${themeSource.id}」(${themeSource.bars}小節)と小節数が違う`);
     }

@@ -1,4 +1,4 @@
-// three.js リール描画（reel-gl.ts）の純関数部分: 円筒の幾何と図柄アトラスの配置。
+// three.js リールのドラム（reel-gl.ts）の純関数部分: 円筒の幾何と図柄アトラスの配置。
 // WebGL 本体はブラウザスモークで見るので、ここでは「どの面が正面に来るか」と
 // 「頂点データがコマ数と整合するか」だけを固定する。
 import { describe, expect, it } from 'vitest';
@@ -6,17 +6,20 @@ import {
   atlasCellUv,
   atlasLayout,
   buildDrumGeometryData,
-  cameraFovDeg,
   drumApothem,
   drumRadius,
   drumRotation,
+  fitSymbolRect,
+  opaqueBounds,
+  ATLAS_CELL_H,
+  ATLAS_CELL_W,
+  SYMBOL_FIT_H,
+  SYMBOL_FIT_W,
   faceAngleAfterRotation,
   lampPosition,
   lampPowerForUnitExposure,
   symbolTransmission,
-  CAMERA_DISTANCE,
   LAMP_DEPTH,
-  VISIBLE_ROWS,
 } from '../src/ui/reel-gl.js';
 
 describe('円筒の幾何', () => {
@@ -67,11 +70,6 @@ describe('円筒の幾何', () => {
     // 面 0 は正面（z 最大）、面 1 はその上
     expect(data.normals[2]).toBeCloseTo(1, 5);
     expect(data.positions[4 * 3 + 1]).toBeGreaterThan(0.4);
-  });
-
-  it('カメラは窓の中心平面に 3 段がちょうど収まる視野角', () => {
-    const half = Math.tan((cameraFovDeg() / 2) * (Math.PI / 180)) * CAMERA_DISTANCE;
-    expect(half * 2).toBeCloseTo(VISIBLE_ROWS, 9);
   });
 });
 
@@ -128,5 +126,30 @@ describe('図柄アトラス', () => {
     const layout = atlasLayout(1);
     expect(layout.cols).toBe(1);
     expect(layout.rows).toBe(1);
+  });
+});
+
+describe('図柄の余白除去', () => {
+  it('不透明な画素を囲む矩形を返し、全部透明なら null', () => {
+    const alphaOf = (x: number, y: number) => (x >= 3 && x <= 6 && y >= 2 && y <= 4 ? 255 : 0);
+    expect(opaqueBounds(alphaOf, 10, 8)).toEqual({ x: 3, y: 2, w: 4, h: 3 });
+    expect(opaqueBounds(() => 0, 10, 8)).toBeNull();
+  });
+
+  it('ほぼ透明な画素（しきい値以下）は余白として扱う', () => {
+    const alphaOf = (x: number, y: number) => (x === 0 && y === 0 ? 5 : x === 4 && y === 4 ? 200 : 0);
+    expect(opaqueBounds(alphaOf, 8, 8)).toEqual({ x: 4, y: 4, w: 1, h: 1 });
+  });
+
+  it('縦長の絵は高さの上限いっぱい、横長の絵は幅の上限いっぱいで、どちらも中央に置く', () => {
+    const tall = fitSymbolRect({ x: 200, y: 100, w: 100, h: 200 });
+    expect(tall.h).toBeCloseTo(ATLAS_CELL_H * SYMBOL_FIT_H, 9);
+    expect(tall.w).toBeCloseTo(tall.h / 2, 9);
+    const wide = fitSymbolRect({ x: 0, y: 0, w: 400, h: 100 });
+    expect(wide.w).toBeCloseTo(ATLAS_CELL_W * SYMBOL_FIT_W, 9);
+    for (const rect of [tall, wide]) {
+      expect(rect.x + rect.w / 2).toBeCloseTo(ATLAS_CELL_W / 2, 9);
+      expect(rect.y + rect.h / 2).toBeCloseTo(ATLAS_CELL_H / 2, 9);
+    }
   });
 });

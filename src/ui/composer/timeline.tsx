@@ -145,7 +145,7 @@ export function Timeline({ composer, view, zoom }: {
     if (!piece || !viewOptions) return [];
     if (view === 'score') return scoreLanes(piece);
     if (chip === 'nes2a03') return nesChannelLanes(piece);
-    if (chip === 'pcm') return [];
+    if (chip === 'pcm' || chip === 'synth') return [];
     return opllChannelLanes(
       arrangePiece(piece, viewOptions.styleId, viewOptions.voices, viewOptions.opllUserPatch).channelNotes,
     );
@@ -280,11 +280,11 @@ export function Timeline({ composer, view, zoom }: {
           </div>
         </div>
 
-        {view === 'channels' && chip === 'pcm' && (
+        {view === 'channels' && (chip === 'pcm' || chip === 'synth') && (
           <div className="tl-row" style={rowStyle}>
             <div className="tl-head tl-head-quiet">チャンネル</div>
             <div className="tl-track tl-note" style={{ width: contentWidth }}>
-              PCM（SoundFont）は声部数の制約が無いため、チャンネルの割り当てはありません。譜面表示で確認できます。
+              {capabilitiesFor(chip).label}は声部数の制約が無いため、チャンネルの割り当てはありません。譜面表示で確認できます。
             </div>
           </div>
         )}

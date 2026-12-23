@@ -20,9 +20,16 @@ const kmmo: ComposeOptions = {
 };
 
 describe('能力プロファイル', () => {
-  it('カタログは3バックエンドを宣言し、既定はOPLL', () => {
-    expect(Object.keys(SOUND_CAPABILITIES).sort()).toEqual(['nes2a03', 'opll', 'pcm']);
+  it('カタログは4バックエンドを宣言し、既定はOPLL', () => {
+    expect(Object.keys(SOUND_CAPABILITIES).sort()).toEqual(['nes2a03', 'opll', 'pcm', 'synth']);
     expect(capabilitiesFor(undefined).id).toBe('opll');
+  });
+
+  it('synth対象ではテンション・ハモリ・スライドが作曲段階から有効になる', () => {
+    const piece = compose({ ...kmmo, soundChip: 'synth', duet: 'on', glide: 'on' });
+    expect(piece.chords.some((chord) => (chord.colorPcs ?? []).length > 0)).toBe(true);
+    expect(piece.duet.length).toBeGreaterThan(0);
+    expect(piece.melody.some((note) => note.glideFrom !== undefined)).toBe(true);
   });
 
   it('PCM対象ではテンションが作曲段階から有効になる', () => {

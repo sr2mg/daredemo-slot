@@ -164,6 +164,11 @@ export function diagnosePiece(piece: Piece): CompositionReport {
     return current;
   };
   const bodyStart = piece.loopStartBeat;
+  const loopFlow = styleForId(piece.styleId)?.texture.flow === 'loop';
+  const silentLeadSection = (index: number): boolean => {
+    const section = piece.songPlan.form.sections[index];
+    return (section?.texture ?? 'normal') !== 'normal' || (section?.mute?.includes('lead') ?? false);
+  };
 
   for (const note of piece.melody) {
     if (note.midi < MELODY_LO || note.midi > MELODY_HI) {
@@ -385,6 +390,17 @@ export function diagnosePiece(piece: Piece): CompositionReport {
     }
   }
 
+  for (const note of piece.stab) {
+    if (note.beat < 0 || note.dur <= 0 || note.beat + note.dur > piece.beats + 0.001) {
+      add('rhythm', 'error', note.beat, note.midi, 'スタブの音価が曲の範囲外');
+    }
+    const chord = chordAt(note.beat);
+    const pc = ((note.midi % 12) + 12) % 12;
+    if (!chord.midis.includes(note.midi) && !chord.pcs.includes(pc) && !(chord.colorPcs ?? []).includes(pc)) {
+      add('harmony', 'error', note.beat, note.midi, `スタブが ${chord.name} の構成音外`);
+    }
+  }
+
   const formSections = piece.songPlan.form.sections;
   const expectedSections = formSections.length;
   const formStarts = sectionStartBars(piece.songPlan.form);
@@ -463,44 +479,46 @@ export function diagnosePiece(piece: Piece): CompositionReport {
   const harmonySignature = (start: number, length: number): string => piece.songPlan.harmony
     .slice(start, start + length).map((bar) => bar.tokens.join('+')).join('|');
   const sectionSignatures = formSections.map((section) => harmonySignature(section.startBar, section.bars));
-  for (const section of formSections) {
-    // 4小節進行を2周する8小節区間で、前後半が同じ進行へ固定されていないか。
-    // 上位戦略の不在区間(トニック回避でスロットを決め直す)は同じ型の反復が設計なので除く。
-    const absence = piece.songPlan.harmony[section.startBar]?.strategyRole === 'absence';
-    if (!absence && section.bars === 8 && section.progressionBars === 4
-      && harmonySignature(section.startBar, 4) === harmonySignature(section.startBar + 4, 4)) {
-      add('harmony', 'warning', bodyStart + section.startBar * 4, -1, `${section.id}の前後半が同じ4小節進行の完全コピーになっている`);
+  if (!loopFlow) {
+    for (const section of formSections) {
+      // 4小節進行を2周する8小節区間で、前後半が同じ進行へ固定されていないか。
+      // 上位戦略の不在区間(トニック回避でスロットを決め直す)は同じ型の反復が設計なので除く。
+      const absence = piece.songPlan.harmony[section.startBar]?.strategyRole === 'absence';
+      if (!absence && section.bars === 8 && section.progressionBars === 4
+        && harmonySignature(section.startBar, 4) === harmonySignature(section.startBar + 4, 4)) {
+        add('harmony', 'warning', bodyStart + section.startBar * 4, -1, `${section.id}の前後半が同じ4小節進行の完全コピーになっている`);
+      }
     }
-  }
-  for (let index = 1; index < formSections.length; index++) {
-    const previous = formSections[index - 1]!;
-    const section = formSections[index]!;
-    if (previous.bars === section.bars && sectionSignatures[index - 1] === sectionSignatures[index]) {
-      add('harmony', 'warning', bodyStart + section.startBar * 4, -1, `${previous.id}と${section.id}が同じ進行の完全コピーになっている`);
+    for (let index = 1; index < formSections.length; index++) {
+      const previous = formSections[index - 1]!;
+      const section = formSections[index]!;
+      if (previous.bars === section.bars && sectionSignatures[index - 1] === sectionSignatures[index]) {
+        add('harmony', 'warning', bodyStart + section.startBar * 4, -1, `${previous.id}と${section.id}が同じ進行の完全コピーになっている`);
+      }
     }
-  }
-  if (formSections.length >= 3) {
-    if (new Set(sectionSignatures).size < Math.min(4, formSections.length)) {
-      add('harmony', 'warning', bodyStart, -1, '和声が複数セクションで完全コピーになっている');
+    if (formSections.length >= 3) {
+      if (new Set(sectionSignatures).size < Math.min(4, formSections.length)) {
+        add('harmony', 'warning', bodyStart, -1, '和声が複数セクションで完全コピーになっている');
+      }
+      const fourSlotSections = formSections.filter((section) => section.progressionBars === 4 && section.bars === 8);
+      const openings = fourSlotSections.map((section) => harmonySignature(section.startBar, 4));
+      if (fourSlotSections.length >= 3 && new Set(openings).size < 3) {
+        add('harmony', 'warning', bodyStart, -1, '各セクションの冒頭4小節が同じ進行へ固定されている');
+      }
+      const rhythmVariants = formSections.map((section) => section.rhythmVariant);
+      if (new Set(rhythmVariants).size < Math.min(3, formSections.length)) {
+        add('form', 'warning', bodyStart, -1, '主旋律リズムが少数の型へ固定されている');
+      }
+      // 主題の再登場は初出区間を元にする設計なので、「全区間が同じ元を参照する」ことは欠陥ではない
+      // (主題が1つの曲型では必然)。参照先の集中は検査しない。
+      if (new Set(formSections.map((section) => section.energy)).size < 3) {
+        add('form', 'warning', bodyStart, -1, 'エネルギー設計に十分な起伏がない');
+      }
     }
-    const fourSlotSections = formSections.filter((section) => section.progressionBars === 4 && section.bars === 8);
-    const openings = fourSlotSections.map((section) => harmonySignature(section.startBar, 4));
-    if (fourSlotSections.length >= 3 && new Set(openings).size < 3) {
-      add('harmony', 'warning', bodyStart, -1, '各セクションの冒頭4小節が同じ進行へ固定されている');
-    }
-    const rhythmVariants = formSections.map((section) => section.rhythmVariant);
-    if (new Set(rhythmVariants).size < Math.min(3, formSections.length)) {
-      add('form', 'warning', bodyStart, -1, '主旋律リズムが少数の型へ固定されている');
-    }
-    // 主題の再登場は初出区間を元にする設計なので、「全区間が同じ元を参照する」ことは欠陥ではない
-    // (主題が1つの曲型では必然)。参照先の集中は検査しない。
-    if (new Set(formSections.map((section) => section.energy)).size < 3) {
-      add('form', 'warning', bodyStart, -1, 'エネルギー設計に十分な起伏がない');
-    }
-  }
-  for (const section of piece.songPlan.form.sections) {
-    if (new Set(section.phraseRhythmVariants).size < 2) {
-      add('form', 'warning', bodyStart + section.startBar * 4, -1, `${section.id}の全フレーズが同じリズム型へ固定されている`);
+    for (const section of piece.songPlan.form.sections) {
+      if (new Set(section.phraseRhythmVariants).size < 2) {
+        add('form', 'warning', bodyStart + section.startBar * 4, -1, `${section.id}の全フレーズが同じリズム型へ固定されている`);
+      }
     }
   }
   // リテラル帰還(literal)のペアは、フレーズ0の類似が装置そのものなので除外して測る。
@@ -512,12 +530,9 @@ export function diagnosePiece(piece: Piece): CompositionReport {
       );
       return source ? `${source.index}:${section.index}` : '';
     }));
-  const texturedSection = (index: number): boolean => (
-    (piece.songPlan.form.sections[index]?.texture ?? 'normal') !== 'normal'
-  );
-  const excessiveMelodicCopies = melodicSectionSimilarities(piece).filter((comparison) => {
+  const excessiveMelodicCopies = loopFlow ? [] : melodicSectionSimilarities(piece).filter((comparison) => {
     // 旋律を持たない区間同士は空の指紋が一致するだけなので比べない。
-    if (texturedSection(comparison.firstSection) || texturedSection(comparison.secondSection)) return false;
+    if (silentLeadSection(comparison.firstSection) || silentLeadSection(comparison.secondSection)) return false;
     const scores = literalReturnPairs.has(`${comparison.firstSection}:${comparison.secondSection}`)
       ? comparison.phraseScores.slice(1)
       : comparison.phraseScores;
@@ -552,9 +567,9 @@ export function diagnosePiece(piece: Piece): CompositionReport {
       || plan.bar === piece.phrasePlan.signatureLeapBar
     ))
   );
-  if (piece.bars >= 8) {
+  if (piece.bars >= 8 && !loopFlow) {
     for (const section of piece.songPlan.form.sections) {
-      if (section.bars < 8 || section.texture !== 'normal') continue;
+      if (section.bars < 8 || silentLeadSection(section.index)) continue;
       // 提示が外部借用(リテラル帰還等でリズム族が異なる)区間は、区間内の反復類似を要求しない。
       if (section.externalMotifPhrases.includes(0)) continue;
       // デバイスが答句だけを変えた場合は問い小節1小節で比較する(2小節要求のままだと
@@ -574,7 +589,7 @@ export function diagnosePiece(piece: Piece): CompositionReport {
     }
     for (const section of piece.songPlan.form.sections) {
       if (section.motifTransform !== 'literal' || section.motifSourceSection === null) continue;
-      if (section.texture !== 'normal') continue;
+      if (silentLeadSection(section.index)) continue;
       const source = piece.songPlan.form.sections.find(
         (candidate) => candidate.id === section.motifSourceSection,
       );
@@ -615,11 +630,14 @@ export function diagnosePiece(piece: Piece): CompositionReport {
       section.echo ? 'echo' : '-',
       section.counterDensity,
       section.ostinatoDensity,
+      section.stabDensity,
       section.accompaniment,
       section.drum,
       section.entrance,
       section.exitFill,
+      section.exitTransition ?? 'none',
       section.ostinatoPeak ?? '-',
+      section.mutedLayers.join(','),
     ].join(':'));
     if (new Set(signatures).size < 2) {
       add('texture', 'warning', bodyStart, -1, '全セクションの編成が同一で、出し引きがない');
@@ -635,7 +653,7 @@ export function diagnosePiece(piece: Piece): CompositionReport {
       + Number(deviceOstinato(section));
     const sectionStart = bodyStart + (formStarts[sectionIndex] ?? 0) * 4;
     const sectionEnd = sectionStart + (formSections[sectionIndex]?.bars ?? piece.bars) * 4;
-    if (textureSections.length > 1 && optionalLayers > 1) {
+    if (!loopFlow && textureSections.length > 1 && optionalLayers > 1) {
       add('texture', 'warning', sectionStart, -1, 'エコー・対旋律・分散和音が同一区間で足し算になっている');
     }
     if (
@@ -656,11 +674,13 @@ export function diagnosePiece(piece: Piece): CompositionReport {
     ['対旋律', textureSections.filter((section) => section.counterDensity > 0).length],
     ['分散和音', textureSections.filter(deviceOstinato).length],
   ] as const;
-  for (const [label, coverage] of deviceCoverage) {
-    if (textureSections.length > 1 && coverage === textureSections.length) {
-      add('texture', 'warning', bodyStart, -1, `${label}が全セクションに貼り付いている`);
-    } else if (textureSections.length >= 5 && coverage > 3) {
-      add('texture', 'warning', bodyStart, -1, `${label}の使用区間が多く、対比を弱めている`);
+  if (!loopFlow) {
+    for (const [label, coverage] of deviceCoverage) {
+      if (textureSections.length > 1 && coverage === textureSections.length) {
+        add('texture', 'warning', bodyStart, -1, `${label}が全セクションに貼り付いている`);
+      } else if (textureSections.length >= 5 && coverage > 3) {
+        add('texture', 'warning', bodyStart, -1, `${label}の使用区間が多く、対比を弱めている`);
+      }
     }
   }
   if (
@@ -719,23 +739,27 @@ export function diagnosePiece(piece: Piece): CompositionReport {
     const barStart = bodyStart + barPlan.bar * 4;
     const grid = gridAt(piece, barStart);
     const feel = grooveAt(piece, barStart);
-    // テクスチャ区間(ロングトーン・パワーコード)は頭打ちもアンカーも要求しない。
-    const textured = texturedSection(sectionIndexAt(piece.songPlan.form, barPlan.bar));
-    const expectedSteps = barPlan.rhythm
-      .map((on, step) => on ? step : -1)
-      .filter((step) => step >= 0);
+    // テクスチャ区間(ロングトーン・パワーコード・グルーヴ)や旋律ミュート区間は頭打ちもアンカーも要求しない。
+    const textured = silentLeadSection(sectionIndexAt(piece.songPlan.form, barPlan.bar));
+    const isRiff16 = barPlan.riff16Steps !== undefined;
+    const expectedSteps = isRiff16
+      ? [...barPlan.riff16Steps!]
+      : barPlan.rhythm
+        .map((on, step) => on ? step : -1)
+        .filter((step) => step >= 0);
     // 発音位置をその小節の格子のステップへ(グルーヴで動いた裏拍は最寄りのステップへ丸める)。
+    const gridSteps = isRiff16 ? grid.sixteenthSteps : grid.steps;
     const actualSteps = piece.melody
       .filter((note) => (
         note.role !== 'ornament'
         && note.beat >= barStart
         && note.beat < barStart + 4
       ))
-      .map((note) => Math.round(((note.beat - barStart) * grid.steps) / 4));
+      .map((note) => Math.round(((note.beat - barStart) * gridSteps) / 4));
     if (expectedSteps.join(',') !== actualSteps.join(',')) {
       add('rhythm', 'error', bodyStart + barPlan.bar * 4, -1, `${barPlan.bar + 1}小節目がPhrasePlanのリズムと不一致`);
     }
-    if (!textured && !actualSteps.includes(0)) {
+    if (!textured && !isRiff16 && !actualSteps.includes(0)) {
       // 意図した休符始まり、または前小節のロングトーンが頭拍を覆う小節は頭打ちを要求しない。
       const barStartBeat = bodyStart + barPlan.bar * 4;
       const coveredBySustain = barPlan.sustainedEntry && piece.melody.some((note) => (
@@ -745,7 +769,7 @@ export function diagnosePiece(piece: Piece): CompositionReport {
         add('rhythm', 'error', barStartBeat, -1, `${barPlan.bar + 1}小節目の強拍に主旋律がない`);
       }
     }
-    if (!textured && !actualSteps.includes(grid.anchorStep)) {
+    if (!textured && !isRiff16 && !actualSteps.includes(grid.anchorStep)) {
       // 半小節タイ(anchorTie)の小節は、直前の発音がアンカー(4x2 の 3 拍目)を跨いで保続していれば頭打ち不要。
       // ただし保続音は先取音の定義どおり、跨いだ先(アンカー時点)の和音の構成音であること。
       const anchorBeat = barStart + stepBeat(grid, grid.anchorStep);
@@ -819,7 +843,7 @@ export function diagnosePiece(piece: Piece): CompositionReport {
     if (!lastPlan || lastPlan.cadence !== 'turnaround') {
       add('loop', 'error', piece.beats, -1, 'ループ終端にターンアラウンド設計がない');
     }
-  } else if (!lastPlan || lastPlan.cadence !== 'closed') {
+  } else if (piece.ending !== 'fade' && (!lastPlan || lastPlan.cadence !== 'closed')) {
     add('form', 'error', piece.beats, -1, '終止曲型の最終小節が完全終止で計画されていない');
   }
 

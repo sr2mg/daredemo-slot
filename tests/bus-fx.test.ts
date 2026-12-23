@@ -102,9 +102,17 @@ describe('スタイル別ドラムキットとバス宣言', () => {
     expect(drumBusFxFor('breaks')).toBeNull();
   });
 
+  it('deepHouseは808/909キット(25)とクラップ上書き(39)・クラッシュ無しのバス宣言を持つ', () => {
+    const drums = arrangeSf2Parts(pieceFor('deepHouse')).drums;
+    expect(drums.every((note) => note.bank === 128 && note.program === 25)).toBe(true);
+    expect(drums.some((note) => note.midi === 39)).toBe(true);
+    expect(drumBusFxFor('deepHouse')?.crush).toBeNull();
+    expect(drumBusFxFor('deepHouse')?.comp).not.toBeNull();
+  });
+
   it('既存スタイルはスタンダードキット(0)のままバス宣言を持たない(後方互換)', () => {
     for (const style of STYLES) {
-      if (style.id === 'dnb' || style.id === 'garage2step' || style.id === 'breaks') continue;
+      if (style.id === 'dnb' || style.id === 'garage2step' || style.id === 'breaks' || style.id === 'deepHouse') continue;
       const drums = arrangeSf2Parts(pieceFor(style.id)).drums;
       expect(drums.every((note) => note.bank === 128 && note.program === 0), style.id).toBe(true);
       expect(drumBusFxFor(style.id), style.id).toBeNull();

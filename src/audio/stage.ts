@@ -21,9 +21,9 @@ export interface StereoWave {
  * (pcm-arrange)・OPLL声部(opll-arrange)が全て同じ語彙を参照する。
  * 役割を増やすときは、この型が各テーブルの網羅を型エラーで強制する。
  */
-export type StageRole = 'lead' | 'duet' | 'counter' | 'ostinato' | 'backing' | 'bass' | 'drums';
+export type StageRole = 'lead' | 'duet' | 'counter' | 'ostinato' | 'backing' | 'stab' | 'bass' | 'drums';
 
-export const STAGE_ROLES: readonly StageRole[] = ['lead', 'duet', 'counter', 'ostinato', 'backing', 'bass', 'drums'];
+export const STAGE_ROLES: readonly StageRole[] = ['lead', 'duet', 'counter', 'ostinato', 'backing', 'stab', 'bass', 'drums'];
 
 /**
  * 試聴用のミックス指定(作曲スタジオのミュート/ソロ)。曲の保存単位(ComposeOptions)には
@@ -58,6 +58,7 @@ export const ROLE_STAGE: Record<StageRole, StagePosition> = {
   counter: { pan: 0.42, depth: 0.45, width: 0.4 },
   ostinato: { pan: -0.42, depth: 0.3, width: 0.45 },
   backing: { pan: 0.12, depth: 0.75, width: 0.9 },
+  stab: { pan: -0.28, depth: 0.48, width: 0.55 },
   bass: { pan: 0, depth: 0.08, width: 0 },
   drums: { pan: 0, depth: 0.22, width: 0 },
 };
