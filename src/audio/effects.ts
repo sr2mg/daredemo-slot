@@ -6,6 +6,10 @@
 import { Xoshiro128 } from '../core/rng.js';
 import type { StereoWave } from './stage.js';
 
+/** Float32 非正規化数（subnormal）による FPU 減速を防ぐゼロ丸め閾値（-400 dB）。 */
+const DENORMAL_FLOOR = 1e-20;
+const ftz = (v: number): number => (Math.abs(v) < DENORMAL_FLOOR ? 0 : v);
+
 /**
  * Schroeder型ステレオリバーブ。
  * - フィードバックはRT60(秒)から導出: fb = 10^(-3·delay/RT60)
@@ -35,8 +39,9 @@ export function stereoReverb(
         const buffer = combBuffers[c]!;
         const index = combIndices[c]!;
         const delayed = buffer[index]!;
-        buffer[index] = dry + delayed * combFeedbacks[c]!;
-        combIndices[c] = (index + 1) % buffer.length;
+        buffer[index] = ftz(dry + delayed * combFeedbacks[c]!);
+        const next = index + 1;
+        combIndices[c] = next === buffer.length ? 0 : next;
         combSum += delayed;
       }
       let wet = combSum / combBuffers.length;
@@ -46,10 +51,11 @@ export function stereoReverb(
         const delayed = buffer[index]!;
         const stageInput = wet;
         wet = -stageInput * allpassGain + delayed;
-        buffer[index] = stageInput + delayed * allpassGain;
-        allpassIndices[a] = (index + 1) % buffer.length;
+        buffer[index] = ftz(stageInput + delayed * allpassGain);
+        const next = index + 1;
+        allpassIndices[a] = next === buffer.length ? 0 : next;
       }
-      out[i] = wet;
+      out[i] = ftz(wet);
     }
     return out;
   };
@@ -62,20 +68,26 @@ export function stereoChorus(input: Float32Array, sampleRate: number): StereoWav
   const depthMs = 5.5;
   const rateHz = 0.55;
   const maxDelay = Math.ceil(((baseMs + depthMs) / 1000) * sampleRate) + 2;
+  const lfoInc = (2 * Math.PI * rateHz) / sampleRate;
+  const msToSamples = sampleRate / 1000;
   const render = (phase: number): Float32Array => {
     const buffer = new Float32Array(maxDelay);
     let writeIndex = 0;
+    let lfoPhase = phase;
     const out = new Float32Array(input.length);
     for (let i = 0; i < input.length; i++) {
       buffer[writeIndex] = input[i]!;
-      const delaySamples = ((baseMs + depthMs * Math.sin(2 * Math.PI * rateHz * (i / sampleRate) + phase)) / 1000) * sampleRate;
+      const delaySamples = (baseMs + depthMs * Math.sin(lfoPhase)) * msToSamples;
+      lfoPhase += lfoInc;
+      if (lfoPhase >= 2 * Math.PI) lfoPhase -= 2 * Math.PI;
       let readPosition = writeIndex - delaySamples;
       while (readPosition < 0) readPosition += maxDelay;
-      const readFloor = Math.floor(readPosition) % maxDelay;
-      const frac = readPosition - Math.floor(readPosition);
-      const next = (readFloor + 1) % maxDelay;
-      out[i] = buffer[readFloor]! + frac * (buffer[next]! - buffer[readFloor]!);
-      writeIndex = (writeIndex + 1) % maxDelay;
+      let readFloor = readPosition | 0;
+      const frac = readPosition - readFloor;
+      if (readFloor >= maxDelay) readFloor -= maxDelay;
+      const next = readFloor + 1 === maxDelay ? 0 : readFloor + 1;
+      out[i] = ftz(buffer[readFloor]! + frac * (buffer[next]! - buffer[readFloor]!));
+      writeIndex = writeIndex + 1 === maxDelay ? 0 : writeIndex + 1;
     }
     return out;
   };
@@ -105,11 +117,11 @@ export function pingPongDelay(
     const outR = bufferR[index]!;
     left[i] = outL;
     right[i] = outR;
-    dampL += (outR - dampL) * 0.4;
-    dampR += (outL - dampR) * 0.4;
-    bufferL[index] = input[i]! + dampL * feedback;
-    bufferR[index] = dampR * feedback;
-    index = (index + 1) % delaySamples;
+    dampL = ftz(dampL + (outR - dampL) * 0.4);
+    dampR = ftz(dampR + (outL - dampR) * 0.4);
+    bufferL[index] = ftz(input[i]! + dampL * feedback);
+    bufferR[index] = ftz(dampR * feedback);
+    index = index + 1 === delaySamples ? 0 : index + 1;
   }
   return { left, right };
 }
@@ -119,7 +131,7 @@ export function onePoleLowpass(wave: Float32Array, sampleRate: number, cutoffHz:
   const alpha = 1 - Math.exp(-2 * Math.PI * cutoffHz / sampleRate);
   let state = 0;
   for (let i = 0; i < wave.length; i++) {
-    state += (wave[i]! - state) * alpha;
+    state = ftz(state + (wave[i]! - state) * alpha);
     wave[i] = state;
   }
 }
@@ -134,7 +146,7 @@ export function onePoleHighpass(wave: Float32Array, sampleRate: number, cutoffHz
   let prevY = 0;
   for (let i = 0; i < wave.length; i++) {
     const x = wave[i]!;
-    const y = alpha * (prevY + x - prevX);
+    const y = ftz(alpha * (prevY + x - prevX));
     prevX = x;
     prevY = y;
     wave[i] = y;
@@ -156,8 +168,11 @@ export function resonantLowpass(
   let a1 = 0;
   let a2 = 0;
   let a3 = 0;
+  let lastFc = -1;
   const updateCoeffs = (fc: number): void => {
     const clamped = Math.max(40, Math.min(maxFc, fc));
+    if (clamped === lastFc) return;
+    lastFc = clamped;
     const g = Math.tan((Math.PI * clamped) / sampleRate);
     a1 = 1 / (1 + g * (g + k));
     a2 = g * a1;
@@ -168,14 +183,18 @@ export function resonantLowpass(
   let ic1eq = 0;
   let ic2eq = 0;
   for (let i = 0; i < wave.length; i++) {
-    if (isDynamic && (i & 15) === 0) updateCoeffs(cutoffHz(i));
+    if ((i & 15) === 0) {
+      if (isDynamic) updateCoeffs(cutoffHz(i));
+      ic1eq = ftz(ic1eq);
+      ic2eq = ftz(ic2eq);
+    }
     const x = wave[i]!;
     const v3 = x - ic2eq;
     const v1 = a1 * ic1eq + a2 * v3;
     const v2 = ic2eq + a2 * ic1eq + a3 * v3;
     ic1eq = 2 * v1 - ic1eq;
     ic2eq = 2 * v2 - ic2eq;
-    wave[i] = v2;
+    wave[i] = ftz(v2);
   }
 }
 
@@ -233,6 +252,7 @@ export function duckWet(wet: StereoWave, dry: Float32Array, sampleRate: number, 
   for (let i = 0; i < dry.length; i++) {
     const level = Math.abs(dry[i]!);
     state += (level - state) * (level > state ? attack : release);
+    if (state < DENORMAL_FLOOR) state = 0;
     envelope[i] = state;
     if (state > peak) peak = state;
   }
@@ -262,8 +282,11 @@ export function svfFilterMono(
   let a1 = 0;
   let a2 = 0;
   let a3 = 0;
+  let lastFc = -1;
   const updateCoeffs = (fc: number): void => {
     const clamped = Math.max(25, Math.min(maxFc, fc));
+    if (clamped === lastFc) return;
+    lastFc = clamped;
     const g = Math.tan((Math.PI * clamped) / sampleRate);
     a1 = 1 / (1 + g * (g + k));
     a2 = g * a1;
@@ -274,17 +297,21 @@ export function svfFilterMono(
   let ic1eq = 0;
   let ic2eq = 0;
   for (let i = 0; i < wave.length; i++) {
-    if (isDynamic && (i & 15) === 0) updateCoeffs(cutoffHz(i));
+    if ((i & 15) === 0) {
+      if (isDynamic) updateCoeffs(cutoffHz(i));
+      ic1eq = ftz(ic1eq);
+      ic2eq = ftz(ic2eq);
+    }
     const x = wave[i]!;
     const v3 = x - ic2eq;
     const v1 = a1 * ic1eq + a2 * v3;
     const v2 = ic2eq + a2 * ic1eq + a3 * v3;
     ic1eq = 2 * v1 - ic1eq;
     ic2eq = 2 * v2 - ic2eq;
-    if (mode === 'lp') wave[i] = v2;
-    else if (mode === 'bp') wave[i] = v1;
-    else if (mode === 'hp') wave[i] = x - k * v1 - v2;
-    else wave[i] = x - k * v1;
+    if (mode === 'lp') wave[i] = ftz(v2);
+    else if (mode === 'bp') wave[i] = ftz(v1);
+    else if (mode === 'hp') wave[i] = ftz(x - k * v1 - v2);
+    else wave[i] = ftz(x - k * v1);
   }
 }
 
@@ -395,9 +422,10 @@ export function cleanStereoReverb(
   ];
   const runAllpass = (ap: { buf: Float32Array; ptr: number; gain: number }, x: number): number => {
     const d = ap.buf[ap.ptr]!;
-    const v = x - ap.gain * d;
+    const v = ftz(x - ap.gain * d);
     ap.buf[ap.ptr] = v;
-    ap.ptr = (ap.ptr + 1) % ap.buf.length;
+    const next = ap.ptr + 1;
+    ap.ptr = next === ap.buf.length ? 0 : next;
     return d + ap.gain * v;
   };
 
@@ -425,13 +453,15 @@ export function cleanStereoReverb(
     if (ap.phase >= 2 * Math.PI) ap.phase -= 2 * Math.PI;
     let readPos = ap.ptr - delay;
     while (readPos < 0) readPos += ap.size;
-    const i0 = Math.floor(readPos) % ap.size;
-    const i1 = (i0 + 1) % ap.size;
-    const frac = readPos - Math.floor(readPos);
+    let i0 = readPos | 0;
+    const frac = readPos - i0;
+    if (i0 >= ap.size) i0 -= ap.size;
+    const i1 = i0 + 1 === ap.size ? 0 : i0 + 1;
     const d = ap.buf[i0]! + frac * (ap.buf[i1]! - ap.buf[i0]!);
-    const v = x - ap.gain * d;
+    const v = ftz(x - ap.gain * d);
     ap.buf[ap.ptr] = v;
-    ap.ptr = (ap.ptr + 1) % ap.size;
+    const next = ap.ptr + 1;
+    ap.ptr = next === ap.size ? 0 : next;
     return d + ap.gain * v;
   };
 
@@ -480,24 +510,24 @@ export function cleanStereoReverb(
     const mL = runModAllpass(modApL, diffL + tankFeedR);
     const outDL1 = dL1.buf[dL1.ptr]!;
     dL1.buf[dL1.ptr] = mL;
-    dL1.ptr = (dL1.ptr + 1) % dL1.size;
-    dampL += (outDL1 - dampL) * dampAlpha;
+    dL1.ptr = dL1.ptr + 1 === dL1.size ? 0 : dL1.ptr + 1;
+    dampL = ftz(dampL + (outDL1 - dampL) * dampAlpha);
     const aL2 = runAllpass(apL2, dampL * decay);
     const outDL2 = dL2.buf[dL2.ptr]!;
     dL2.buf[dL2.ptr] = aL2;
-    dL2.ptr = (dL2.ptr + 1) % dL2.size;
+    dL2.ptr = dL2.ptr + 1 === dL2.size ? 0 : dL2.ptr + 1;
     tankFeedL = outDL2;
 
     // タンク R
     const mR = runModAllpass(modApR, diffR + tankFeedL);
     const outDR1 = dR1.buf[dR1.ptr]!;
     dR1.buf[dR1.ptr] = mR;
-    dR1.ptr = (dR1.ptr + 1) % dR1.size;
-    dampR += (outDR1 - dampR) * dampAlpha;
+    dR1.ptr = dR1.ptr + 1 === dR1.size ? 0 : dR1.ptr + 1;
+    dampR = ftz(dampR + (outDR1 - dampR) * dampAlpha);
     const aR2 = runAllpass(apR2, dampR * decay);
     const outDR2 = dR2.buf[dR2.ptr]!;
     dR2.buf[dR2.ptr] = aR2;
-    dR2.ptr = (dR2.ptr + 1) % dR2.size;
+    dR2.ptr = dR2.ptr + 1 === dR2.size ? 0 : dR2.ptr + 1;
     tankFeedR = outDR2;
 
     // 非対称マルチタップ出力（広がりのあるベルベット系プレート残響）。
@@ -515,8 +545,8 @@ export function cleanStereoReverb(
       + readTap(dL2, 0.813) * 0.35
       - readTap(dR1, 0.493) * 0.32
     ) * 0.52;
-    outL[i] = Number.isFinite(wetL) ? wetL : 0;
-    outR[i] = Number.isFinite(wetR) ? wetR : 0;
+    outL[i] = Number.isFinite(wetL) ? ftz(wetL) : 0;
+    outR[i] = Number.isFinite(wetR) ? ftz(wetR) : 0;
   }
 
   return { left: outL, right: outR };
@@ -551,6 +581,12 @@ export function monoBelow(
     const mid = 0.5 * (l + r);
     const side0 = 0.5 * (l - r);
     // 1 段目 HPF
+    if ((i & 15) === 0) {
+      s1Ic1 = ftz(s1Ic1);
+      s1Ic2 = ftz(s1Ic2);
+      s2Ic1 = ftz(s2Ic1);
+      s2Ic2 = ftz(s2Ic2);
+    }
     const v3a = side0 - s1Ic2;
     const v1a = a1 * s1Ic1 + a2 * v3a;
     const v2a = s1Ic2 + a2 * s1Ic1 + a3 * v3a;
@@ -563,7 +599,7 @@ export function monoBelow(
     const v2b = s2Ic2 + a2 * s2Ic1 + a3 * v3b;
     s2Ic1 = 2 * v1b - s2Ic1;
     s2Ic2 = 2 * v2b - s2Ic2;
-    const sideOut = side1 - k * v1b - v2b;
+    const sideOut = ftz(side1 - k * v1b - v2b);
     left[i] = mid + sideOut;
     right[i] = mid - sideOut;
   }
@@ -645,7 +681,7 @@ export function highShelfStereo(
     let y2 = 0;
     for (let i = 0; i < wave.length; i++) {
       const x = wave[i]!;
-      const y = c0 * x + c1 * x1 + c2 * x2 - d1 * y1 - d2 * y2;
+      const y = ftz(c0 * x + c1 * x1 + c2 * x2 - d1 * y1 - d2 * y2);
       x2 = x1;
       x1 = x;
       y2 = y1;
@@ -764,9 +800,10 @@ export function tapePingPongDelay(
   const readTape = (buf: Float32Array, wPtr: number, delay: number): number => {
     let pos = wPtr - delay;
     while (pos < 0) pos += size;
-    const i0 = Math.floor(pos) % size;
-    const i1 = (i0 + 1) % size;
-    const frac = pos - Math.floor(pos);
+    let i0 = pos | 0;
+    const frac = pos - i0;
+    if (i0 >= size) i0 -= size;
+    const i1 = i0 + 1 === size ? 0 : i0 + 1;
     return buf[i0]! + frac * (buf[i1]! - buf[i0]!);
   };
 
@@ -789,17 +826,17 @@ export function tapePingPongDelay(
     right[i] = outR;
 
     // クロスフィードバック経路の LP → HP（テープの温かい丸みと低域整理）
-    lpL += (outR - lpL) * lpAlpha;
-    const fbL = hpAlpha * (hpPrevYL + lpL - hpPrevXL);
+    lpL = ftz(lpL + (outR - lpL) * lpAlpha);
+    const fbL = ftz(hpAlpha * (hpPrevYL + lpL - hpPrevXL));
     hpPrevXL = lpL; hpPrevYL = fbL;
 
-    lpR += (outL - lpR) * lpAlpha;
-    const fbR = hpAlpha * (hpPrevYR + lpR - hpPrevXR);
+    lpR = ftz(lpR + (outL - lpR) * lpAlpha);
+    const fbR = ftz(hpAlpha * (hpPrevYR + lpR - hpPrevXR));
     hpPrevXR = lpR; hpPrevYR = fbR;
 
-    bufL[wPtr] = input[i]! + fbL * feedback;
-    bufR[wPtr] = fbR * feedback;
-    wPtr = (wPtr + 1) % size;
+    bufL[wPtr] = ftz(input[i]! + fbL * feedback);
+    bufR[wPtr] = ftz(fbR * feedback);
+    wPtr = wPtr + 1 === size ? 0 : wPtr + 1;
   }
   return { left, right };
 }
@@ -827,8 +864,8 @@ export function applyBandSplitSidechain(
   for (let i = 0; i < length; i++) {
     const xL = left[i]!;
     const xR = right[i]!;
-    lpL += (xL - lpL) * alpha;
-    lpR += (xR - lpR) * alpha;
+    lpL = ftz(lpL + (xL - lpL) * alpha);
+    lpR = ftz(lpR + (xR - lpR) * alpha);
     const hpL = xL - lpL;
     const hpR = xR - lpR;
     const duckEnv = 1 - Math.max(0, Math.min(1, scGain[i]!));

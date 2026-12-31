@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   duckWet,
+  onePoleHighpass,
   onePoleLowpass,
   pingPongDelay,
+  resonantLowpass,
   stereoChorus,
   stereoReverb,
 } from '../src/audio/effects.js';
@@ -124,5 +126,32 @@ describe('DSPプリミティブ', () => {
     const late = wet.left[rate - 1]!;
     expect(early).toBeLessThan(0.35); // 沈む
     expect(late).toBeGreaterThan(0.45); // 開花
+  });
+
+  it('IIRフィルタは無音減衰尾に Float32 非正規化数（subnormal）を残さない', () => {
+    const sr = 44100;
+    const len = sr * 2;
+    const makeImpulse = () => {
+      const buf = new Float32Array(len);
+      buf[0] = 0.9;
+      return buf;
+    };
+    const countSubnormals = (buf: Float32Array): number => {
+      let count = 0;
+      for (let i = 0; i < buf.length; i++) {
+        const a = Math.abs(buf[i]!);
+        if (a > 0 && a < 1e-37) count++;
+      }
+      return count;
+    };
+    const lp = makeImpulse();
+    onePoleLowpass(lp, sr, 400);
+    const hp = makeImpulse();
+    onePoleHighpass(hp, sr, 400);
+    const svf = makeImpulse();
+    resonantLowpass(svf, sr, 1800, 1.1);
+    expect(countSubnormals(lp)).toBe(0);
+    expect(countSubnormals(hp)).toBe(0);
+    expect(countSubnormals(svf)).toBe(0);
   });
 });

@@ -192,6 +192,48 @@ describe('SF2パーサ(合成最小フォント)', () => {
     expect(late).toBeGreaterThan(880 * 2 * 0.85);
     expect(late).toBeLessThan(880 * 2 * 1.15);
   });
+
+  it('長時間の Decay / Release 漸化式が理論の指数減衰と一致し NaN なく滑らかに減衰する', () => {
+    const rate = 44100;
+    const sustainLevel = 0.25;
+    const decaySec = 2.0;
+    const releaseSec = 1.5;
+    const durSec = 2.2;
+    const totalSec = 4.0;
+    // 一定値 DC=1 のサンプルを使い、エンベロープ曲線そのものを直接検証する
+    const dcLen = 1024;
+    const dcData = new Int16Array(dcLen).fill(16384);
+    const dcFont = {
+      presets: [{
+        name: 'dc',
+        bank: 0,
+        program: 0,
+        zones: [{
+          keyLo: 0, keyHi: 127, velLo: 0, velHi: 127,
+          sample: { name: 'dc', start: 0, end: dcLen, loopStart: 0, loopEnd: dcLen - 1, rate, originalKey: 60, correction: 0, type: 1 },
+          rootKey: 60, cents: 0, scaleTuning: 100, sampleModes: 1, attenuationCb: 0, exclusiveClass: 0,
+          delaySec: 0, attackSec: 0.001, holdSec: 0, decaySec, sustainLevel, releaseSec,
+        }],
+      }],
+      sampleData: dcData,
+    };
+    const wave = renderSf2(dcFont, [
+      { program: 0, bank: 0, midi: 60, velocity: 127, startSec: 0, durSec, gain: 1 },
+    ], rate, totalSec);
+    expect(wave.some((v) => !Number.isFinite(v))).toBe(false);
+    const unit = (16384 / 32768) * 0.25;
+    // Decay 中間（1.0s）: sustainLevel^(1.0/2.0) = 0.5
+    const midDecay = wave[Math.floor(1.0 * rate)]! / unit;
+    expect(midDecay).toBeCloseTo(sustainLevel ** (0.999 / decaySec), 4);
+    // Sustain 領域（2.1s）
+    const inSustain = wave[Math.floor(2.1 * rate)]! / unit;
+    expect(inSustain).toBeCloseTo(sustainLevel, 5);
+    // Release 中盤（durSec + 0.5s = 2.7s）: sustainLevel * 0.0001^(0.5/1.5)
+    const inRelease = wave[Math.floor((durSec + 0.5) * rate)]! / unit;
+    expect(inRelease).toBeCloseTo(sustainLevel * 0.0001 ** (0.5 / releaseSec), 4);
+    // 末尾はほぼ無音
+    expect(Math.abs(wave[wave.length - 1]!)).toBeLessThan(1e-4);
+  });
 });
 
 describe('PCM編曲(Piece→GMノート)', () => {
@@ -229,7 +271,11 @@ describe('PCM編曲(Piece→GMノート)', () => {
 
   it('同梱GeneralUser GSで実際に音が出る(統合)', async () => {
     const buffer = readFileSync('public/soundfonts/GeneralUser-GS.sf2');
-    const font = parseSf2(buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength));
+    const arrayBuffer =
+      buffer.byteOffset === 0 && buffer.byteLength === buffer.buffer.byteLength && buffer.buffer instanceof ArrayBuffer
+        ? buffer.buffer
+        : buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
+    const font = parseSf2(arrayBuffer);
     expect(font.presets.length).toBeGreaterThan(100);
     const def = await renderSf2Bgm(piece, font);
     expect(def.sampleRate).toBe(SF2_SAMPLE_RATE);

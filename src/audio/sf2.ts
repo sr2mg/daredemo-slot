@@ -371,9 +371,15 @@ export function renderSf2Stems(
   const send = new Float32Array(sendWeight ? out.length : 0);
   const voices: Voice[] = [];
   const exclusiveActive = new Map<string, Voice>();
+  const presetCache = new Map<number, { preset: Sf2Preset; font: Sf2Font } | null>();
   const sorted = [...notes].sort((a, b) => a.startSec - b.startSec);
   for (const note of sorted) {
-    const resolved = findSf2Preset(fonts, note.bank, note.program);
+    const pkey = (note.bank << 8) | note.program;
+    let resolved = presetCache.get(pkey);
+    if (resolved === undefined) {
+      resolved = findSf2Preset(fonts, note.bank, note.program);
+      presetCache.set(pkey, resolved);
+    }
     if (!resolved) continue;
     for (const zone of resolved.preset.zones) {
       if (note.midi < zone.keyLo || note.midi > zone.keyHi) continue;
@@ -399,10 +405,11 @@ export function renderSf2Stems(
     }
   }
 
+  const invSr = 1 / sampleRate;
   for (const voice of voices) {
     const { zone, note, data } = voice;
     const noteSendWeight = sendWeight ? sendWeight(note) : 0;
-    const ratio = (zone.sample.rate / sampleRate)
+    const ratio = (zone.sample.rate * invSr)
       * 2 ** (((note.midi - zone.rootKey) * zone.scaleTuning + zone.cents) / 1200);
     // ポルタメント: 開始時は前音の音高、共有規則(glide.ts)の時間で目標へ等比で滑る。
     const glideCents = note.glideFromMidi !== undefined ? (note.glideFromMidi - note.midi) * 100 : 0;
@@ -414,6 +421,11 @@ export function renderSf2Stems(
     const baseAmp = 10 ** (-(zone.attenuationCb * 0.4) / 200)
       * (note.velocity / 127) ** 2
       * note.gain;
+    if (baseAmp === 0) continue;
+    const ampScale = baseAmp * (0.25 / 32768);
+    const sendScale = ampScale * noteSendWeight;
+    const hasSend = noteSendWeight > 0;
+    const hasGlide = glideSamples > 0;
     const loops = zone.sampleModes === 1 || zone.sampleModes === 3;
     const startIndex = Math.floor(note.startSec * sampleRate);
     const releaseStartIndex = Math.floor(voice.releaseStartSec * sampleRate);
@@ -421,41 +433,83 @@ export function renderSf2Stems(
       out.length,
       Math.floor((voice.releaseStartSec + voice.releaseSec + 0.05) * sampleRate),
     );
+    if (startIndex >= endIndex) continue;
     let position = zone.sample.start;
+    const sampleEnd = zone.sample.end;
     const loopStart = zone.sample.loopStart;
-    const loopEnd = Math.min(zone.sample.loopEnd, zone.sample.end);
-    const attackEnd = zone.delaySec + zone.attackSec;
+    const loopEnd = Math.min(zone.sample.loopEnd, sampleEnd);
+    const loopLen = loopEnd - loopStart;
+    const hasLoop = loops && loopLen > 0;
+    const delaySec = zone.delaySec;
+    const attackSec = Math.max(1e-6, zone.attackSec);
+    const decaySec = Math.max(1e-6, zone.decaySec);
+    const attackEnd = delaySec + zone.attackSec;
     const holdEnd = attackEnd + zone.holdSec;
     const decayEnd = holdEnd + zone.decaySec;
+    const sustainLevel = zone.sustainLevel;
+    // 等比減衰をループ外の係数計算＋毎サンプルの乗算漸化式に落とす（Math.pow の大量呼び出しを除去）。
+    const decayMul = sustainLevel > 0 && sustainLevel < 1
+      ? sustainLevel ** (1 / (decaySec * sampleRate))
+      : sustainLevel >= 1 ? 1 : 0;
+    const relEffSec = Math.max(0.005, voice.releaseSec);
+    const releaseMul = 0.0001 ** (1 / (relEffSec * sampleRate));
+    const delayIdx = startIndex + Math.ceil(delaySec * sampleRate);
+    const attackIdx = startIndex + Math.ceil(attackEnd * sampleRate);
+    const holdIdx = startIndex + Math.ceil(holdEnd * sampleRate);
+    const decayIdx = startIndex + Math.ceil(decayEnd * sampleRate);
+    let decayEnv = 1;
+    let decayInit = false;
+    let relEnv = 1;
+    let relInit = false;
     for (let i = startIndex; i < endIndex; i++) {
-      if (position + 1 >= zone.sample.end) {
-        if (loops && loopEnd > loopStart) position = loopStart + (position - loopEnd);
+      if (position + 1 >= sampleEnd) {
+        if (hasLoop) position = loopStart + (position - loopEnd);
         else break;
       }
-      if (loops && position >= loopEnd && loopEnd > loopStart) {
+      if (hasLoop && position >= loopEnd) {
         position = loopStart + (position - loopEnd);
       }
-      const t = (i - startIndex) / sampleRate;
       let env: number;
-      if (t < zone.delaySec) env = 0;
-      else if (t < attackEnd) env = (t - zone.delaySec) / zone.attackSec;
-      else if (t < holdEnd) env = 1;
-      else if (t < decayEnd) {
-        // 線形dB(等比)でsustainへ降りる。
-        env = Math.max(zone.sustainLevel, zone.sustainLevel ** ((t - holdEnd) / zone.decaySec));
-      } else env = zone.sustainLevel;
+      if (i < delayIdx) {
+        env = 0;
+      } else if (i < attackIdx) {
+        env = ((i - startIndex) * invSr - delaySec) / attackSec;
+      } else if (i < holdIdx) {
+        env = 1;
+      } else if (i < decayIdx) {
+        if (!decayInit) {
+          // 初回のみ端数 dt から厳密に初期化して元実装との誤差を抑える。
+          const dt = (i - startIndex) * invSr - holdEnd;
+          decayEnv = sustainLevel > 0 && sustainLevel < 1
+            ? sustainLevel ** (dt / decaySec)
+            : sustainLevel >= 1 ? 1 : 0;
+          decayInit = true;
+        } else {
+          decayEnv *= decayMul;
+        }
+        env = decayEnv > sustainLevel ? decayEnv : sustainLevel;
+      } else {
+        env = sustainLevel;
+      }
       if (i >= releaseStartIndex) {
-        const dtRelease = (i - releaseStartIndex) / sampleRate;
-        env *= 0.0001 ** (dtRelease / Math.max(0.005, voice.releaseSec));
+        if (!relInit) {
+          const dtRelease = (i - releaseStartIndex) * invSr;
+          relEnv = dtRelease === 0 ? 1 : 0.0001 ** (dtRelease / relEffSec);
+          relInit = true;
+        } else {
+          relEnv *= releaseMul;
+        }
+        env *= relEnv;
         if (env < 0.00005) break;
       }
-      const floor = Math.floor(position);
-      const frac = position - floor;
-      const sample = (data[floor]! + frac * (data[floor + 1]! - data[floor]!)) / 32768;
-      const value = sample * env * baseAmp * 0.25;
-      out[i] = out[i]! + value;
-      if (noteSendWeight > 0) send[i] = send[i]! + value * noteSendWeight;
-      if (glideSamples > 0) {
+      if (env > 0) {
+        const floor = position | 0;
+        const s0 = data[floor]!;
+        const sample = s0 + (position - floor) * (data[floor + 1]! - s0);
+        out[i] = out[i]! + sample * env * ampScale;
+        if (hasSend) send[i] = send[i]! + sample * env * sendScale;
+      }
+      if (hasGlide) {
         const elapsed = i - startIndex;
         if (elapsed >= glideSamples) {
           currentRatio = ratio;

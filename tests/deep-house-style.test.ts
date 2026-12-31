@@ -184,7 +184,11 @@ describe('4. PCM DSP・サイドチェイン・実フォントレンダリング
       tonality: 'minor', form, seed: 42, soundChip: 'pcm', intro: false,
     });
     const buffer = readFileSync('public/soundfonts/GeneralUser-GS.sf2');
-    const font = parseSf2(buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength));
+    const arrayBuffer =
+      buffer.byteOffset === 0 && buffer.byteLength === buffer.buffer.byteLength && buffer.buffer instanceof ArrayBuffer
+        ? buffer.buffer
+        : buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
+    const font = parseSf2(arrayBuffer);
     const rendered = await renderSf2Bgm(piece, font);
     expect(rendered.sampleRate).toBe(SF2_SAMPLE_RATE);
     expect(rendered.wave.some((v) => !Number.isFinite(v))).toBe(false);
