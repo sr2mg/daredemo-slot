@@ -1,21 +1,15 @@
 /**
- * 筐体まるごとの WebGL 描画（three.js）。
+ * パチスロ実機 A タイプ 3D 筐体シーン（Three.js × OpenCASCADE B-rep CAD GLB）。
  *
- * リール帯だけが立体で周りが平らなボタン UI だと、目は全体を「Web アプリ」と判定する。
- * ここでは上部パネル・リール窓・表示器・操作部（BET / レバー / ストップ）・メダル投入口までを
- * 1 つのシーンに置き、同じ環境光と同じ 1 灯で照らす。光源が揃うので、陰影と映り込みの向きが食い違わない。
- *
- * 役割分担:
- * - 動きと状態はここには持たない。親（App）がコマ位置・ランプ・表示値を渡し、このモジュールは描くだけ。
- * - 操作の受け口は DOM のボタンのまま（data-testid・disabled・キーボード操作・読み上げを保つ）。
- *   透明にしたボタンを、立体のボタンが画面に映る位置へこのモジュールが重ねる（anchors）。
- * - リール帯は reel-gl.ts のドラムをそのまま 3 本置く。帯のシェーダーも筐体と同じ線形の光量で出し、
- *   同じ後段を通る。
- * - 後段は「ブルーム → トーンマッピング」。バックライトの紙や電飾は 1 を超える光量で描き、
- *   写真と同じく白飛びして周りへにじむ。全部を 0〜1 に収めると、光っている物が「明るい色の面」に見える。
- *
- * 長さの単位は 1 コマの高さ（reel-gl.ts と同じ）。筐体は実機の比率（幅 : 上部パネル : リール部 : 操作部）を
- * 目安に組むが、実在機種の意匠は写さない（パネル絵・ランプ配置は本作のもの）。
+ * 設計:
+ * - 静的シェル・額縁・中空下皿・払い出し口・コイン投入タワー・スピーカー枠・鍵穴は
+ *   tools/cad/build-cabinet-cad.py（build123d / OpenCASCADE）で生成した水密 CAD GLB
+ *   （src/ui/assets/cabinet-cad.glb）を読み込み、ノード名ごとに物理 PBR 素材を割り当てる。
+ * - 動きと発光のある機構（3本のリールドラム・5ライン有効ラインランプ・スモーク埋込告知窓・
+ *   7セグ/状態表示バイザー・凹面照光ストップボタン・前傾スタートレバー・MAX BET / 1-BET / 精算・
+ *   バックライト下パネル・下皿の銀色メダル群）は cabinet-spec.ts の同一ミリ仕様座標で組む。
+ * - DOM ボタン（data-testid・disabled・キーボード・読み上げ）は透明アンカーとして
+ *   立体のボタン位置へリアルタイム投影する（'inspect' 自由鑑賞モード中のみドラッグ優先）。
  */
 import {
   AdditiveBlending,
@@ -30,20 +24,21 @@ import {
   Group,
   HalfFloatType,
   HemisphereLight,
+  InstancedMesh,
   LatheGeometry,
+  Matrix4,
   Mesh,
   MeshBasicMaterial,
   MeshPhysicalMaterial,
   MeshStandardMaterial,
   NeutralToneMapping,
   Object3D,
-  PCFSoftShadowMap,
   Path,
+  PCFShadowMap,
   PerspectiveCamera,
   PlaneGeometry,
-  PMREMGenerator,
   PointLight,
-  RepeatWrapping,
+  Quaternion,
   Scene,
   Shape,
   SphereGeometry,
@@ -56,57 +51,99 @@ import {
   WebGLRenderTarget,
 } from 'three';
 import type { Material, Texture } from 'three';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import cabinetCadUrl from './assets/cabinet-cad.glb?url';
 import type { StatusLamps } from './cabinet-fx.js';
+import {
+  bindCadMaterials,
+  createCabinetMaterials,
+  createParlorEnvironment,
+  PRISM_CROWN_IDLE,
+  PRISM_SIDE_IDLE,
+} from './cabinet-materials.js';
+import {
+  CABINET_SPEC,
+  CAMERA_DISTANCE,
+  CAMERA_MODES,
+  CAMERA_RISE,
+  FACE_HW,
+  MM_PER_KOMA,
+  PANEL_Z,
+  PLAY_H,
+  REEL_COUNT,
+  REEL_GAP,
+  REEL_WIDTH,
+  VIEW_CENTER_Y,
+  VIEW_H,
+  VIEW_W,
+  WINDOW_OUTER_HH,
+  WINDOW_OUTER_HW,
+  cabinetFovDeg,
+  counterText,
+  deckSurface,
+  deckSurfaceMm,
+  mm,
+  paylineLampLit,
+  reelSightDrop,
+  reelX,
+  sevenSegmentMask,
+  validateCabinetZones,
+} from './cabinet-spec.js';
+import type { CabinetCameraMode, CabinetSpec, CabinetZoneSpec, SurfaceFrame } from './cabinet-spec.js';
+import {
+  DISPLAY_PX_H,
+  DISPLAY_PX_W,
+  createHaloTexture,
+  createLabelTexture,
+  createLowerPanelTexture,
+  createNoticeGraphicTexture,
+  createReelFaceplateTexture,
+  drawDisplayVisor,
+} from './cabinet-textures.js';
+import type { DisplayVisorContent } from './cabinet-textures.js';
 import { createReelDrum, drumApothem, LAMPS_ALL_ON } from './reel-gl.js';
 import type { LampLevels, ReelDrum, SymbolLook } from './reel-gl.js';
 
+// 既存テスト・外部参照との 100% 互換のため仕様定数・純関数をすべて再エクスポート
+export {
+  CABINET_SPEC,
+  CAMERA_DISTANCE,
+  CAMERA_MODES,
+  CAMERA_RISE,
+  MM_PER_KOMA,
+  PLAY_H,
+  REEL_COUNT,
+  REEL_GAP,
+  REEL_WIDTH,
+  VIEW_CENTER_Y,
+  VIEW_H,
+  VIEW_W,
+  cabinetFovDeg,
+  counterText,
+  deckSurface,
+  deckSurfaceMm,
+  mm,
+  paylineLampLit,
+  reelSightDrop,
+  reelX,
+  sevenSegmentMask,
+  validateCabinetZones,
+};
+export type { CabinetCameraMode, CabinetSpec, CabinetZoneSpec, SurfaceFrame };
+
 // ---------------------------------------------------------------------------
-// 寸法（単位: コマ。z = 0 はリール帯の正面、+z が手前）
+// 後段シェーダー（色相を保つ高輝度リミッタ＋高域通過ブルーム）
 
-/** リール帯の幅（従来の .reel と同じ 19:12） */
-export const REEL_WIDTH = 19 / 12;
-/** リール同士のすき間 */
-export const REEL_GAP = 0.1;
-export const REEL_COUNT = 3;
-
-/** カメラに収める範囲（リールパネル面での幅・高さ）。canvas の縦横比もこれに合わせる */
-export const VIEW_W = 10.4;
-export const VIEW_H = 12.3;
-/**
- * 遊ぶのに必要な高さ（canvas の下端から、リール窓の上の枠まで）。
- * 画面の高さに全体が収まらないときは上部パネル側を切るが、この高さだけは必ず 1 画面に入れる
- */
-export const PLAY_H = 7.8;
-/** 収める範囲の中心の高さ */
-const VIEW_CENTER_Y = 0.3;
-/**
- * カメラからリールパネル面までの距離と、視野中心からの高さ。
- * 着席した打ち手の目（盤面から 50〜60cm、リール窓より 15〜20cm 上）に合わせ、約 15° 見下ろす。
- * 遠くから正対すると平行投影に近くなり、リールが円筒ではなく平らな札に写る。
- */
-export const CAMERA_DISTANCE = 17;
-export const CAMERA_RISE = 4.5;
-
-/**
- * にじみ（ブルーム）: この光量を超えた分だけが周りへにじむ。筐体の面（1 以下）はにじまない。
- * 光量は RGB の最大値で測る（BLOOM_HIGH_PASS）。輝度で測ると青い電飾だけがにじまない
- */
-const BLOOM_THRESHOLD = 1.0;
-const BLOOM_STRENGTH = 0.22;
-const BLOOM_RADIUS = 0.45;
-/** 環境（RoomEnvironment）の向き [rad]。照明箱は方位 -2°・97° にあり、その中間を手前へ向ける */
-const ENVIRONMENT_TURN = (-47 * Math.PI) / 180;
-/**
- * にじませる前の光量の上限。平行光源がクロムやヘアラインの凹凸に映る点は数百倍の光量になり、
- * そのままだと 1 画素のきらめきが面全体のにじみになる。写真のセンサーが飽和するのと同じく、ここで頭を打たせる
- */
+const BLOOM_THRESHOLD = 1.12;
+const BLOOM_STRENGTH = 0.16;
+const BLOOM_RADIUS = 0.4;
 const HIGHLIGHT_CEILING = 2.0;
 
 const CEILING_SHADER = {
@@ -124,17 +161,12 @@ const CEILING_SHADER = {
     varying vec2 vUv;
     void main() {
       vec4 texel = texture2D(tDiffuse, vUv);
-      // 成分ごとに切ると色相が回る（青 → 水色）。RGB の最大値が上限に収まるよう、全成分を同じ率で縮める
       float peak = max(texel.r, max(texel.g, texel.b));
       gl_FragColor = vec4(texel.rgb * min(1.0, uCeiling / max(peak, 1e-4)), texel.a);
     }
   `,
 };
 
-/**
- * ブルームの高域通過。three の既定（LuminosityHighPassShader）は、輝度が閾値を超えた画素の色を全量通す。
- * それだと閾値ちょうどの面（リールの紙）が丸ごとにじむので、超えた分だけを色相を保って通す
- */
 const BLOOM_HIGH_PASS = /* glsl */ `
   uniform sampler2D tDiffuse;
   uniform float luminosityThreshold;
@@ -146,275 +178,8 @@ const BLOOM_HIGH_PASS = /* glsl */ `
   }
 `;
 
-/** リールパネル（窓の周りの化粧板）の正面の z */
-const PANEL_Z = 0.5;
-/** 化粧板の半幅。その外側が左右の柱 */
-const FACE_HW = 3.9;
-const BODY_HW = 4.4;
-/** 窓の内側開口（帯の直前。ここで 3 段ちょうどに切る）と、化粧板面の外側開口（面取りぶん広い） */
-const WINDOW_HW = (REEL_COUNT * REEL_WIDTH + (REEL_COUNT - 1) * REEL_GAP) / 2 + 0.04;
-const WINDOW_HH = 1.5;
-const WINDOW_INNER_Z = 0.1;
-const WINDOW_FLARE = 0.18;
-const REEL_PANEL_Y0 = -3.25;
-const REEL_PANEL_Y1 = 2.2;
-/** 表示器（ランプと 7 セグ）の帯 */
-const DISPLAY_W = 7.2;
-const DISPLAY_H = 1.2;
-const DISPLAY_Y = -2.55;
-/** 上部パネルの絵（panel.png は 560x266） */
-const ART_W = 7.5;
-const ART_ASPECT = 560 / 266;
-const ART_H = ART_W / ART_ASPECT;
-const ART_Y = REEL_PANEL_Y1 + 0.12 + ART_H / 2;
-
-/** 操作部の断面（[z, y]）。棚（BET・投入口）と、手前に傾いた面（レバー・ストップ） */
-const SHELF_A: readonly [number, number] = [0.5, -3.2];
-const SHELF_B: readonly [number, number] = [1.9, -3.95];
-const FACE_B: readonly [number, number] = [2.5, -5.0];
-
-/** リール i（0 = 左）の中心の x */
-export function reelX(reel: number): number {
-  return (reel - (REEL_COUNT - 1) / 2) * (REEL_WIDTH + REEL_GAP);
-}
-
-/** 収める高さ VIEW_H がリールパネル面でちょうど入る垂直視野角 [deg] */
-export function cabinetFovDeg(): number {
-  const distance = Math.hypot(CAMERA_DISTANCE, CAMERA_RISE);
-  return (2 * Math.atan(VIEW_H / 2 / distance) * 180) / Math.PI;
-}
-
-/**
- * リール帯を窓の中心からどれだけ下げて置くか [コマ]。
- * 見下ろすと、奥にある帯は手前の化粧板に対して上へずれて見える（視差）。
- * 化粧板の有効ライン表示（高さ 0）を通る視線が帯の正面に当たる高さへ中段を合わせる。
- * 上段が窓の上枠に隠れるのも同じずれなので、これで 3 段とも窓に収まる
- */
-export function reelSightDrop(): number {
-  return (PANEL_Z * (VIEW_CENTER_Y + CAMERA_RISE)) / CAMERA_DISTANCE;
-}
-
-export interface SurfaceFrame {
-  /** 面上の点（筐体ローカル） */
-  position: [number, number, number];
-  /** 面の外向き法線（単位長。x 成分は 0） */
-  normal: [number, number, number];
-}
-
-/**
- * 操作部の断面の 1 辺 a→b 上で、割合 s の位置にある点と外向き法線。
- * 断面は [z, y] で与える。辺が手前下がりのとき、法線は上・手前を向く。
- */
-export function deckSurface(
-  a: readonly [number, number],
-  b: readonly [number, number],
-  s: number,
-  x: number,
-): SurfaceFrame {
-  const tz = b[0] - a[0];
-  const ty = b[1] - a[1];
-  const len = Math.hypot(tz, ty);
-  return {
-    position: [x, a[1] + ty * s, a[0] + tz * s],
-    normal: [0, tz / len, -ty / len],
-  };
-}
-
 // ---------------------------------------------------------------------------
-// 純関数: 7 セグ表示
-
-/** セグメントのビット: a=上 b=右上 c=右下 d=下 e=左下 f=左上 g=中 */
-const SEG = { a: 1, b: 2, c: 4, d: 8, e: 16, f: 32, g: 64 } as const;
-const SEGMENTS: Record<string, number> = {
-  '0': SEG.a | SEG.b | SEG.c | SEG.d | SEG.e | SEG.f,
-  '1': SEG.b | SEG.c,
-  '2': SEG.a | SEG.b | SEG.d | SEG.e | SEG.g,
-  '3': SEG.a | SEG.b | SEG.c | SEG.d | SEG.g,
-  '4': SEG.b | SEG.c | SEG.f | SEG.g,
-  '5': SEG.a | SEG.c | SEG.d | SEG.f | SEG.g,
-  '6': SEG.a | SEG.c | SEG.d | SEG.e | SEG.f | SEG.g,
-  '7': SEG.a | SEG.b | SEG.c,
-  '8': SEG.a | SEG.b | SEG.c | SEG.d | SEG.e | SEG.f | SEG.g,
-  '9': SEG.a | SEG.b | SEG.c | SEG.d | SEG.f | SEG.g,
-  '-': SEG.g,
-};
-
-/** 1 文字 → 点灯するセグメントのビット集合（表示できない文字は消灯） */
-export function sevenSegmentMask(ch: string): number {
-  return SEGMENTS[ch] ?? 0;
-}
-
-/** 表示器の桁数に合わせた文字列。右詰め・先頭は消灯（ゼロ埋めしない）。桁あふれは上限で止める */
-export function counterText(value: number, digits: number): string {
-  const max = 10 ** digits - 1;
-  const v = Math.max(0, Math.min(max, Math.floor(Number.isFinite(value) ? value : 0)));
-  return String(v).padStart(digits, ' ');
-}
-
-// ---------------------------------------------------------------------------
-// 表示器の描画（2D キャンバス → 発光テクスチャ）
-
-const DISPLAY_PX_W = 1536;
-const DISPLAY_PX_H = 256;
-const CREDIT_DIGITS = 5;
-const WIN_DIGITS = 3;
-const LAMP_LIT = '#ffb62e';
-const LED_LIT = '#ff3a22';
-const LED_OFF = '#2a0705';
-
-function drawSegmentDigit(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, mask: number) {
-  const t = w * 0.17; // セグメントの太さ
-  const gap = t * 0.18;
-  const half = h / 2;
-  const horizontal = (cy: number) => {
-    const x0 = x + t / 2 + gap;
-    const x1 = x + w - t / 2 - gap;
-    ctx.beginPath();
-    ctx.moveTo(x0, cy);
-    ctx.lineTo(x0 + t / 2, cy - t / 2);
-    ctx.lineTo(x1 - t / 2, cy - t / 2);
-    ctx.lineTo(x1, cy);
-    ctx.lineTo(x1 - t / 2, cy + t / 2);
-    ctx.lineTo(x0 + t / 2, cy + t / 2);
-    ctx.closePath();
-    ctx.fill();
-  };
-  const vertical = (cx: number, y0: number, y1: number) => {
-    const a = y0 + gap;
-    const b = y1 - gap;
-    ctx.beginPath();
-    ctx.moveTo(cx, a);
-    ctx.lineTo(cx + t / 2, a + t / 2);
-    ctx.lineTo(cx + t / 2, b - t / 2);
-    ctx.lineTo(cx, b);
-    ctx.lineTo(cx - t / 2, b - t / 2);
-    ctx.lineTo(cx - t / 2, a + t / 2);
-    ctx.closePath();
-    ctx.fill();
-  };
-  const top = y + t / 2;
-  const mid = y + half;
-  const bottom = y + h - t / 2;
-  const left = x + t / 2;
-  const right = x + w - t / 2;
-  const parts: [number, () => void][] = [
-    [SEG.a, () => horizontal(top)],
-    [SEG.g, () => horizontal(mid)],
-    [SEG.d, () => horizontal(bottom)],
-    [SEG.f, () => vertical(left, top, mid)],
-    [SEG.b, () => vertical(right, top, mid)],
-    [SEG.e, () => vertical(left, mid, bottom)],
-    [SEG.c, () => vertical(right, mid, bottom)],
-  ];
-  // 消灯セグメントも薄く見える（実機の 7 セグは樹脂越しに形が透ける）
-  ctx.shadowBlur = 0;
-  ctx.fillStyle = LED_OFF;
-  for (const [, draw] of parts) draw();
-  ctx.fillStyle = LED_LIT;
-  ctx.shadowColor = LED_LIT;
-  ctx.shadowBlur = t * 1.4;
-  for (const [bit, draw] of parts) if (mask & bit) draw();
-  ctx.shadowBlur = 0;
-}
-
-function drawCounter(ctx: CanvasRenderingContext2D, x: number, label: string, text: string) {
-  const digitW = 46;
-  const digitH = 96;
-  const pitch = 58;
-  const width = text.length * pitch + 26;
-  // 表示窓（黒い凹み）
-  ctx.fillStyle = '#060303';
-  ctx.strokeStyle = '#3a3a40';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.roundRect(x, 96, width, 128, 10);
-  ctx.fill();
-  ctx.stroke();
-  ctx.save();
-  ctx.transform(1, 0, -0.07, 1, 12, 0); // 7 セグは少し右へ傾いている
-  for (let i = 0; i < text.length; i++) {
-    drawSegmentDigit(ctx, x + 18 + i * pitch, 112, digitW, digitH, sevenSegmentMask(text[i]!));
-  }
-  ctx.restore();
-  ctx.fillStyle = '#9a9aa6';
-  ctx.font = '600 30px "Arial Narrow", Arial, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(label, x + width / 2, 62);
-  return width;
-}
-
-function drawLampPill(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, text: string, lit: boolean) {
-  ctx.beginPath();
-  ctx.roundRect(x, y, w, h, Math.min(h / 2, 14));
-  if (lit) {
-    ctx.shadowColor = LAMP_LIT;
-    ctx.shadowBlur = 26;
-    ctx.fillStyle = LAMP_LIT;
-    ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.fillStyle = '#2a1600';
-  } else {
-    ctx.fillStyle = '#140f08';
-    ctx.fill();
-    ctx.strokeStyle = '#3a2c14';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-    ctx.fillStyle = '#5c4a26';
-  }
-  ctx.font = `700 ${Math.round(h * 0.5)}px "Arial Narrow", Arial, sans-serif`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(text, x + w / 2, y + h / 2 + 1);
-}
-
-interface DisplayContent {
-  credit: number;
-  win: number;
-  lamps: StatusLamps;
-  /** 点滅ランプの現在の位相 */
-  blinkOn: boolean;
-}
-
-function drawDisplay(ctx: CanvasRenderingContext2D, content: DisplayContent) {
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.shadowBlur = 0;
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, DISPLAY_PX_W, DISPLAY_PX_H);
-  const { lamps, blinkOn } = content;
-  // 上段: INSERT / BET 1-2-3 / REPLAY、下段: START / WAIT（実機の表示パネルの並びを目安に）
-  drawLampPill(ctx, 44, 46, 190, 66, 'INSERT', lamps.insert && blinkOn);
-  drawLampPill(ctx, 44, 142, 190, 66, 'START', lamps.start && blinkOn);
-  for (let n = 1; n <= 3; n++) {
-    drawLampPill(ctx, 262 + (n - 1) * 84, 46, 70, 66, String(n), n <= lamps.betCount);
-  }
-  ctx.fillStyle = '#8a8a96';
-  ctx.font = '600 26px "Arial Narrow", Arial, sans-serif';
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'middle';
-  ctx.fillText('BET', 518, 80);
-  drawLampPill(ctx, 262, 142, 190, 66, 'REPLAY', lamps.replay);
-  drawLampPill(ctx, 480, 142, 150, 66, 'WAIT', lamps.wait);
-  const creditX = 760;
-  const creditW = drawCounter(ctx, creditX, 'CREDIT', counterText(content.credit, CREDIT_DIGITS));
-  drawCounter(ctx, creditX + creditW + 70, 'WIN', counterText(content.win, WIN_DIGITS));
-}
-
-function displayKey(c: DisplayContent): string {
-  const l = c.lamps;
-  return [
-    counterText(c.credit, CREDIT_DIGITS),
-    counterText(c.win, WIN_DIGITS),
-    l.insert && c.blinkOn,
-    l.start && c.blinkOn,
-    l.betCount,
-    l.replay,
-    l.wait,
-  ].join('|');
-}
-
-// ---------------------------------------------------------------------------
-// 形の部品
+// 補助ジオメトリ
 
 function roundedRect(path: Shape | Path, x: number, y: number, w: number, h: number, r: number) {
   path.moveTo(x + r, y);
@@ -428,25 +193,6 @@ function roundedRect(path: Shape | Path, x: number, y: number, w: number, h: num
   path.absarc(x + r, y + r, r, Math.PI, Math.PI * 1.5, false);
 }
 
-/** 穴あきの枠（面取り付き）。内寸 w×h、枠の太さ t、奥行き depth。原点は開口の中心、背面が z = 0 */
-function frameRing(w: number, h: number, t: number, depth: number, radius: number): ExtrudeGeometry {
-  const shape = new Shape();
-  roundedRect(shape, -w / 2 - t, -h / 2 - t, w + 2 * t, h + 2 * t, radius + t);
-  const hole = new Path();
-  roundedRect(hole, -w / 2, -h / 2, w, h, radius);
-  shape.holes.push(hole);
-  const bevel = Math.min(t, depth) * 0.3;
-  return new ExtrudeGeometry(shape, {
-    depth: depth - bevel,
-    bevelEnabled: true,
-    bevelSize: bevel,
-    bevelThickness: bevel,
-    bevelSegments: 3,
-    curveSegments: 10,
-  });
-}
-
-/** 押し出し形状の UV を、正面から見た矩形 [x0, x0+w] × [y0, y0+h] に貼り直す */
 function projectUv(geometry: BufferGeometry, x0: number, y0: number, w: number, h: number) {
   const position = geometry.getAttribute('position');
   const uv = new Float32Array(position.count * 2);
@@ -457,58 +203,6 @@ function projectUv(geometry: BufferGeometry, x0: number, y0: number, w: number, 
   geometry.setAttribute('uv', new BufferAttribute(uv, 2));
 }
 
-/** 窓の面取り（外側開口 → 内側開口へすぼまる 4 面） */
-function windowRecess(): BufferGeometry {
-  const ox = WINDOW_HW + WINDOW_FLARE;
-  const oy = WINDOW_HH + WINDOW_FLARE;
-  const ix = WINDOW_HW;
-  const iy = WINDOW_HH;
-  const zo = PANEL_Z - 0.02;
-  const zi = WINDOW_INNER_Z;
-  // 外周 4 点・内周 4 点（左下から反時計回り）
-  const outer = [[-ox, -oy], [ox, -oy], [ox, oy], [-ox, oy]] as const;
-  const inner = [[-ix, -iy], [ix, -iy], [ix, iy], [-ix, iy]] as const;
-  const positions: number[] = [];
-  for (let k = 0; k < 4; k++) {
-    const n = (k + 1) % 4;
-    const [ax, ay] = outer[k]!;
-    const [bx, by] = outer[n]!;
-    const [cx, cy] = inner[n]!;
-    const [dx, dy] = inner[k]!;
-    positions.push(ax, ay, zo, bx, by, zo, cx, cy, zi, ax, ay, zo, cx, cy, zi, dx, dy, zi);
-  }
-  const geometry = new BufferGeometry();
-  geometry.setAttribute('position', new BufferAttribute(new Float32Array(positions), 3));
-  geometry.computeVertexNormals();
-  return geometry;
-}
-
-/** 操作部の本体（断面を幅方向へ押し出す） */
-function deckGeometry(): ExtrudeGeometry {
-  const bevel = 0.04;
-  const shape = new Shape();
-  // 断面は [z, y]。Shape の x を z として描き、あとで y 軸まわりに回して幅方向へ向ける
-  shape.moveTo(0.2, SHELF_A[1]);
-  shape.lineTo(SHELF_A[0], SHELF_A[1]);
-  shape.lineTo(SHELF_B[0], SHELF_B[1]);
-  shape.lineTo(FACE_B[0], FACE_B[1]);
-  shape.lineTo(FACE_B[0] - 0.1, FACE_B[1] - 0.22);
-  shape.lineTo(0.7, FACE_B[1] - 0.5);
-  shape.lineTo(0.2, FACE_B[1] - 0.5);
-  shape.closePath();
-  const geometry = new ExtrudeGeometry(shape, {
-    depth: 2 * BODY_HW - 2 * bevel,
-    bevelEnabled: true,
-    bevelSize: bevel,
-    bevelThickness: bevel,
-    bevelSegments: 3,
-  });
-  geometry.rotateY(-Math.PI / 2); // (x, y, z) → (-z, y, x): 断面の x が手前方向、押し出しが -x 方向
-  geometry.translate(BODY_HW - bevel, 0, 0);
-  return geometry;
-}
-
-/** 面の法線に y 軸を合わせた入れ物（ボタン類は y 軸を「面から生える向き」として作る） */
 function onSurface(frame: SurfaceFrame, lift = 0): Group {
   const group = new Group();
   const n = new Vector3(...frame.normal);
@@ -517,178 +211,6 @@ function onSurface(frame: SurfaceFrame, lift = 0): Group {
   return group;
 }
 
-function labelTexture(text: string, w: number, h: number, color: string, font: string): CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = color;
-  ctx.font = font;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(text, w / 2, h / 2 + 2);
-  const texture = new CanvasTexture(canvas);
-  texture.colorSpace = SRGBColorSpace;
-  texture.anisotropy = 4;
-  return texture;
-}
-
-/**
- * 表面のむら。three は roughnessMap の G・bumpMap の R を読むので、灰色 1 枚で両方に使える。
- * 真っ平らで均一な面は映り込みが一様になり、CG に見える最大の要因になる。
- * - grain: シボ加工の樹脂（細かい粒）
- * - brushed: ヘアライン仕上げの金属（横に流れる筋）
- * - smudge: 光沢面の拭きむら（大きくゆるい濃淡）
- */
-function surfaceTexture(kind: 'grain' | 'brushed' | 'smudge'): CanvasTexture {
-  const size = 256;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  // 再現性のある乱数（見た目がリロードごとに変わらないように）
-  let seed = kind === 'grain' ? 11 : kind === 'brushed' ? 23 : 37;
-  const random = () => {
-    seed = (seed * 1664525 + 1013904223) >>> 0;
-    return seed / 4294967296;
-  };
-  if (kind === 'smudge') {
-    ctx.fillStyle = '#8a8a8a';
-    ctx.fillRect(0, 0, size, size);
-    for (let i = 0; i < 46; i++) {
-      const x = random() * size;
-      const y = random() * size;
-      const r = 20 + random() * 70;
-      const light = random() < 0.5;
-      // 端をまたぐ分も描いて、繰り返しの継ぎ目を消す
-      for (const [ox, oy] of [[0, 0], [size, 0], [-size, 0], [0, size], [0, -size]] as const) {
-        const g = ctx.createRadialGradient(x + ox, y + oy, 0, x + ox, y + oy, r);
-        g.addColorStop(0, light ? 'rgba(255,255,255,0.16)' : 'rgba(0,0,0,0.16)');
-        g.addColorStop(1, 'rgba(128,128,128,0)');
-        ctx.fillStyle = g;
-        ctx.fillRect(0, 0, size, size);
-      }
-    }
-  } else {
-    const image = ctx.createImageData(size, size);
-    for (let y = 0; y < size; y++) {
-      // ヘアラインは行ごとに基準の明るさを決め、横方向にはゆっくりしか変えない
-      let streak = random();
-      for (let x = 0; x < size; x++) {
-        if (kind === 'brushed') streak = streak * 0.94 + random() * 0.06;
-        const v = kind === 'grain' ? 96 + random() * 128 : 70 + streak * 150 + random() * 24;
-        const i = (y * size + x) * 4;
-        image.data[i] = v;
-        image.data[i + 1] = v;
-        image.data[i + 2] = v;
-        image.data[i + 3] = 255;
-      }
-    }
-    ctx.putImageData(image, 0, 0);
-  }
-  const texture = new CanvasTexture(canvas);
-  texture.wrapS = RepeatWrapping;
-  texture.wrapT = RepeatWrapping;
-  texture.anisotropy = 8;
-  return texture;
-}
-
-/** 光のにじみ（発光部の周りに足す放射グラデーション） */
-function haloTexture(): CanvasTexture {
-  const size = 128;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
-  g.addColorStop(0, 'rgba(255,255,255,0.9)');
-  g.addColorStop(0.35, 'rgba(255,255,255,0.32)');
-  g.addColorStop(1, 'rgba(255,255,255,0)');
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, size, size);
-  return new CanvasTexture(canvas);
-}
-
-/** リールパネルの印刷（黒地に金の縁取り・中段マーカー・告知ランプの台座） */
-function reelPanelTexture(): CanvasTexture {
-  const w = 2 * FACE_HW;
-  const h = REEL_PANEL_Y1 - REEL_PANEL_Y0;
-  const scale = 220; // px / コマ
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.round(w * scale);
-  canvas.height = Math.round(h * scale);
-  const ctx = canvas.getContext('2d')!;
-  // キャンバス座標（上が 0）←→ 筐体座標
-  const px = (x: number) => (x + FACE_HW) * scale;
-  const py = (y: number) => (REEL_PANEL_Y1 - y) * scale;
-  const base = ctx.createLinearGradient(0, 0, 0, canvas.height);
-  base.addColorStop(0, '#2c2c33');
-  base.addColorStop(0.5, '#222229');
-  base.addColorStop(1, '#2a2a30');
-  ctx.fillStyle = base;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  // 細かいヘアライン（横方向）。面の映り込みに方向感が出る
-  ctx.globalAlpha = 0.05;
-  for (let y = 0; y < canvas.height; y += 3) {
-    ctx.fillStyle = y % 6 === 0 ? '#ffffff' : '#000000';
-    ctx.fillRect(0, y, canvas.width, 1);
-  }
-  ctx.globalAlpha = 1;
-  // 窓まわりの金の二重線
-  const gold = ctx.createLinearGradient(0, py(2), 0, py(-2));
-  gold.addColorStop(0, '#f4d98a');
-  gold.addColorStop(0.5, '#b8862c');
-  gold.addColorStop(1, '#e8c56a');
-  ctx.strokeStyle = gold;
-  for (const [pad, lw] of [[0.5, 5], [0.6, 2]] as const) {
-    ctx.lineWidth = lw;
-    ctx.beginPath();
-    ctx.roundRect(
-      px(-WINDOW_HW - pad),
-      py(WINDOW_HH + pad),
-      (WINDOW_HW + pad) * 2 * scale,
-      (WINDOW_HH + pad) * 2 * scale,
-      0.22 * scale,
-    );
-    ctx.stroke();
-  }
-  // 中段（有効ライン）のマーカー
-  ctx.fillStyle = '#e04a2a';
-  for (const side of [-1, 1]) {
-    const tip = px(side * (WINDOW_HW + WINDOW_FLARE + 0.06));
-    const back = px(side * (WINDOW_HW + WINDOW_FLARE + 0.3));
-    ctx.beginPath();
-    ctx.moveTo(tip, py(0));
-    ctx.lineTo(back, py(0.14));
-    ctx.lineTo(back, py(-0.14));
-    ctx.closePath();
-    ctx.fill();
-  }
-  // 告知ランプの銘と、右側の有効ライン表示（1 ライン機の中段）
-  ctx.fillStyle = gold;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.font = `italic 800 ${Math.round(0.2 * scale)}px "Arial Narrow", Arial, sans-serif`;
-  const sideX = WINDOW_HW + WINDOW_FLARE + (FACE_HW - WINDOW_HW - WINDOW_FLARE) / 2 + 0.02;
-  ctx.fillText('CHANCE', px(-sideX), py(0.42));
-  ctx.font = `700 ${Math.round(0.15 * scale)}px "Arial Narrow", Arial, sans-serif`;
-  ctx.fillStyle = '#b9bcc6';
-  ctx.fillText('LINE', px(sideX + 0.08), py(0.3));
-  ctx.strokeStyle = '#e04a2a';
-  ctx.lineWidth = 0.035 * scale;
-  ctx.beginPath();
-  ctx.roundRect(px(sideX - 0.2), py(0.14), 0.56 * scale, 0.28 * scale, 0.06 * scale);
-  ctx.stroke();
-  ctx.fillStyle = '#f0f0f4';
-  ctx.font = `800 ${Math.round(0.2 * scale)}px "Arial Narrow", Arial, sans-serif`;
-  ctx.fillText('1', px(sideX + 0.08), py(0));
-  const texture = new CanvasTexture(canvas);
-  texture.colorSpace = SRGBColorSpace;
-  texture.anisotropy = 8;
-  return texture;
-}
-
-/** パネル絵が無いときの代わり（暗い放射グラデーション） */
 function placeholderArt(): CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 560;
@@ -705,64 +227,72 @@ function placeholderArt(): CanvasTexture {
   return texture;
 }
 
+function displayKey(c: DisplayVisorContent): string {
+  const l = c.lamps;
+  return [
+    counterText(c.credit, 5),
+    counterText(c.win, 3),
+    l.insert && c.blinkOn,
+    l.start && c.blinkOn,
+    l.betCount,
+    l.replay,
+    l.wait,
+  ].join('|');
+}
+
 // ---------------------------------------------------------------------------
-// ビュー
+// 公開インタフェース
 
 export type ControlId = 'bet' | 'lever' | 'stop0' | 'stop1' | 'stop2';
 
 export interface CabinetState {
   credit: number;
   win: number;
-  /** 表示パネルの状態ランプ（cabinet-fx.statusLamps） */
   lamps: StatusLamps;
-  /** 告知ランプ */
   notice: 'off' | 'on' | 'rainbow';
-  /** BET ボタンが押せる（照光する） */
   betLit: boolean;
-  /** レバーが有効（握り玉の根元のリングが光る） */
   leverLit: boolean;
-  /** ストップボタンが押せる（照光する） */
   stopLit: readonly boolean[];
-  /** 確定フラッシュの位相。null = フラッシュ中でない */
   flash: boolean | null;
+  /** ボーナス消化中（クラウン・サイド電飾の祝祭脈動） */
+  inBonus?: boolean;
+  /** 下パネル消灯（確定フラッシュ暗転や演出時） */
+  lowerPanelOff?: boolean;
 }
 
 export interface CabinetView {
-  /** 図柄帯を差し替える（機種切り替え）。コマ数が変わればドラムの半径に合わせて筐体も置き直す */
   setStrips(strips: readonly (readonly string[])[]): void;
   setKoma(reel: number, koma: number): void;
   setReelLamps(reel: number, levels: LampLevels): void;
   setState(state: CabinetState): void;
-  /** 押下の動き（ボタンの沈み込み・レバーの倒れ）を 1 回再生する */
   press(control: ControlId): void;
+  setCameraMode(mode: CabinetCameraMode): void;
+  /** デバッグ・多視点検証用: 任意の角度・距離へ即時移動 */
+  setCameraPose(azimuthDeg: number, elevationDeg: number, distance: number, targetY?: number): void;
+  /** CAD GLB の読み込みが完了しているか */
+  isReady(): boolean;
   dispose(): void;
 }
 
 export interface CabinetOptions {
   lookOf: (symbol: string) => SymbolLook;
-  /** 上部パネルの絵の URL（無ければ無地） */
   panelImage: string | null;
-  /** 立体のボタンが映る位置へ重ねる DOM 要素（host の中に absolute で置いてあること） */
   anchors: Partial<Record<ControlId, HTMLElement>>;
-  /** 端末の devicePixelRatio の上限（既定 3） */
   maxPixelRatio?: number;
 }
 
 const BLINK_MS = 600;
-const STOP_LIT = new Color(0x2f7dff);
-const STOP_IDLE = new Color(0x190a0a);
-const BET_LIT = new Color(0xff8a1e);
-const NOTICE_ON = new Color(0xffc23a);
-const TRIM_IDLE = new Color(0x3d6dff);
-/** 柱の電飾の光量。上限（HIGHLIGHT_CEILING）を少し超える程度。大きく超えると縁の画素が太り、色も白へ寄る */
-const TRIM_IDLE_LEVEL = 3;
-const TRIM_FLASH = new Color(0xfff0c0);
-const CROWN_IDLE = new Color(0xe0101a);
+const STOP_LIT = new Color(0x2878ff);
+const STOP_IDLE = new Color(0x22080a);
+const BET_LIT = new Color(0xff8418);
+const NOTICE_ON = new Color(0xffbe2e);
+const TRIM_FLASH = new Color(0xfff1c4);
+const PAYLINE_COLORS: Record<number, Color> = {
+  1: new Color(0xff4028),
+  2: new Color(0xffb424),
+  3: new Color(0x38d890),
+};
 
-/**
- * host に canvas を足し、筐体を描くビューを作る。
- * WebGL が使えない環境では WebGLRenderer のコンストラクタが投げるので、呼び出し側で捕まえて代替表示にする。
- */
 export function createCabinetView(host: HTMLElement, options: CabinetOptions): CabinetView {
   const canvas = document.createElement('canvas');
   canvas.className = 'cabinet-canvas';
@@ -777,28 +307,39 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
     throw error;
   }
   renderer.setClearColor(0x000000, 0);
-  // 彩度と色相を保つトーンマッピング（電飾やパネルの色が白へ寄らない）
   renderer.toneMapping = NeutralToneMapping;
-  renderer.toneMappingExposure = 1.0;
+  renderer.toneMappingExposure = 1.04;
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = PCFSoftShadowMap;
-  // 影が動くのはボタンとレバーが動くときだけ。リール回転中の毎フレーム更新は要らない
+  renderer.shadowMap.type = PCFShadowMap;
   renderer.shadowMap.autoUpdate = false;
   const maxPixelRatio = options.maxPixelRatio ?? 3;
 
+  let disposed = false;
+  let rafId = 0;
+  let loopReady = false;
+  let width = 0;
+  let height = 0;
+  let frames = 0;
+  let blinkTimer = 0;
+
   const scene = new Scene();
-  const pmrem = new PMREMGenerator(renderer);
-  const roomEnvironment = new RoomEnvironment();
-  const environment = pmrem.fromScene(roomEnvironment, 0.04).texture;
-  scene.environment = environment;
-  scene.environmentIntensity = 0.5;
-  // 環境の照明箱が打ち手の真後ろに来ないよう回す。真後ろにあると、手前へ傾いた操作部とガラスが
-  // その箱を正面から映し、面全体が白く飽和する。箱を斜め後ろの左右へ逃がすと、映り込みは縁の光沢に留まる
-  scene.environmentRotation.y = ENVIRONMENT_TURN;
+  const parlorEnv = createParlorEnvironment(renderer);
+  scene.environment = parlorEnv.texture;
+  scene.environmentIntensity = 0.68;
 
-  const camera = new PerspectiveCamera(cabinetFovDeg(), VIEW_W / VIEW_H, 4, 80);
+  const camera = new PerspectiveCamera(cabinetFovDeg(), VIEW_W / VIEW_H, 2.5, 90);
+  const controls = new OrbitControls(camera, canvas);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+  controls.enablePan = true;
+  controls.minDistance = 7.5;
+  controls.maxDistance = 38;
+  controls.minAzimuthAngle = -Math.PI * 0.48;
+  controls.maxAzimuthAngle = Math.PI * 0.48;
+  controls.minPolarAngle = Math.PI * 0.16;
+  controls.maxPolarAngle = Math.PI * 0.68;
+  controls.enabled = false;
 
-  // 後段: 線形・高輝度のまま描き、にじみを足してから、最後にトーンマッピングと表示色への変換を掛ける
   const composerTarget = new WebGLRenderTarget(1, 1, { type: HalfFloatType, samples: 4 });
   const composer = new EffectComposer(renderer, composerTarget);
   composer.addPass(new RenderPass(scene, camera));
@@ -810,64 +351,19 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
   composer.addPass(bloom);
   composer.addPass(new OutputPass());
 
-  const disposables: { dispose(): void }[] = [environment, pmrem];
+  const disposables: { dispose(): void }[] = [parlorEnv];
   const track = <T extends { dispose(): void }>(item: T): T => {
     disposables.push(item);
     return item;
   };
+  const mats = track(createCabinetMaterials());
+  const haloTex = track(createHaloTexture());
+  const haloMeshes = new Map<MeshBasicMaterial, Mesh>();
 
-  // --- 材質 ---------------------------------------------------------------
-  const interior = track(new MeshBasicMaterial({ color: 0x040404 }));
-  const chrome = track(new MeshStandardMaterial({ color: 0xe6e8ee, metalness: 1, roughness: 0.1 }));
-  // 上を向いた面の縁取りは梨地のメッキ。鏡面だと天井の照明をそのまま映し、縁全体が発光して見える
-  const satin = track(new MeshStandardMaterial({ color: 0xc9ccd4, metalness: 1, roughness: 0.42 }));
-  const gold = track(new MeshStandardMaterial({ color: 0xd9ae55, metalness: 1, roughness: 0.2 }));
-  const grain = track(surfaceTexture('grain'));
-  const brushedMap = track(surfaceTexture('brushed'));
-  const smudge = track(surfaceTexture('smudge'));
-  brushedMap.repeat.set(1, 3);
-  const brushed = track(
-    new MeshStandardMaterial({
-      color: 0xc4c8d2,
-      metalness: 1,
-      roughness: 0.5,
-      roughnessMap: brushedMap,
-      bumpMap: brushedMap,
-      bumpScale: 0.6,
-    }),
-  );
-  // 黒い樹脂や塗装でも反射率は 2〜4% ある（sRGB で 0x28〜0x38）。それより暗いと光を当てても面の形が出ない
-  const blackGloss = track(
-    new MeshPhysicalMaterial({
-      color: 0x2a2a30,
-      roughness: 0.4,
-      roughnessMap: smudge,
-      metalness: 0.1,
-      clearcoat: 1,
-      clearcoatRoughness: 0.16,
-      clearcoatRoughnessMap: smudge,
-    }),
-  );
-  // 操作部はシボ加工のつや消し樹脂（手が触れる場所は光沢にしない）。光沢だと主光源の反射が面全体に乗って板金に見える
-  const deckGrain = track(surfaceTexture('grain'));
-  deckGrain.repeat.set(10, 10);
-  const deckMaterial = track(
-    new MeshStandardMaterial({
-      color: 0x34343a,
-      roughness: 0.95,
-      roughnessMap: deckGrain,
-      bumpMap: deckGrain,
-      bumpScale: 0.35,
-      metalness: 0,
-    }),
-  );
-  const screwMaterial = track(new MeshStandardMaterial({ color: 0x6f737c, metalness: 1, roughness: 0.35 }));
-  const halo = track(haloTexture());
-  /** 発光部のにじみ。面に寝かせた板に放射グラデーションを加算で重ねる */
   const makeHalo = (size: number, parent: Object3D): MeshBasicMaterial => {
     const material = track(
       new MeshBasicMaterial({
-        map: halo,
+        map: haloTex,
         transparent: true,
         blending: AdditiveBlending,
         depthWrite: false,
@@ -876,46 +372,17 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
       }),
     );
     const mesh = new Mesh(track(new PlaneGeometry(size, size)), material);
-    mesh.renderOrder = 2;
+    mesh.renderOrder = 3;
     parent.add(mesh);
     haloMeshes.set(material, mesh);
     return material;
   };
-  const haloMeshes = new Map<MeshBasicMaterial, Mesh>();
-  /** 小さなビス（十字の溝つき）。面に置いた入れ物の y 軸方向へ頭を出す */
-  const addScrew = (parent: Object3D, x: number, z: number, radius = 0.055) => {
-    const head = new Mesh(track(new CylinderGeometry(radius, radius * 1.08, 0.03, 20)), screwMaterial);
-    head.position.set(x, 0.015, z);
-    head.castShadow = true;
-    parent.add(head);
-    for (const turn of [0.4, 0.4 + Math.PI / 2]) {
-      const groove = new Mesh(track(new PlaneGeometry(radius * 1.3, radius * 0.22)), interior);
-      groove.rotation.set(-Math.PI / 2, 0, turn);
-      groove.position.set(x, 0.0305, z);
-      parent.add(groove);
-    }
-  };
-  const rubber = track(new MeshStandardMaterial({ color: 0x1e1e21, roughness: 0.85, metalness: 0 }));
-  const recessMaterial = track(
-    new MeshStandardMaterial({ color: 0x2c2c33, roughness: 0.6, metalness: 0.2, side: DoubleSide }),
-  );
-  /** ガラス: 環境の映り込みだけを上から足す（下の絵やリールは暗くしない） */
-  const glass = track(
-    new MeshStandardMaterial({
-      color: 0x16181c,
-      metalness: 1,
-      roughness: 0.1,
-      roughnessMap: smudge,
-      transparent: true,
-      blending: AdditiveBlending,
-      depthWrite: false,
-    }),
-  );
 
-  // --- 筐体 ---------------------------------------------------------------
-  // shell の z = 0 がリール帯の正面。コマ数でドラムの半径が変わるので、shell ごと前後させる
+  // --- 筐体シェルルート -----------------------------------------------------
+  // shell の z=0 がリール帯の正面。コマ数で apothem が変わるので shell ごと前後させる
   const shell = new Group();
   scene.add(shell);
+
   const add = (geometry: BufferGeometry, material: Material, parent: Object3D = shell): Mesh => {
     const mesh = new Mesh(track(geometry), material);
     mesh.castShadow = true;
@@ -924,32 +391,56 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
     return mesh;
   };
 
-  // 本体（見えない裏側のすき間を塞ぐ）と左右の柱、上の飾り
-  add(new RoundedBoxGeometry(2 * BODY_HW, 4.9, 1.6, 2, 0.08), blackGloss).position.set(0, -5.6, -0.55);
-  for (const side of [-1, 1]) {
-    const x = side * (FACE_HW + (BODY_HW - FACE_HW) / 2);
-    add(new RoundedBoxGeometry(BODY_HW - FACE_HW, 12.9, 1.3, 3, 0.1), blackGloss).position.set(x, 0, PANEL_Z - 0.4);
-  }
-  const trimMaterial = track(
-    new MeshStandardMaterial({ color: 0x0a0a12, roughness: 0.3, emissive: TRIM_IDLE, emissiveIntensity: TRIM_IDLE_LEVEL }),
-  );
-  for (const side of [-1, 1]) {
-    const x = side * (FACE_HW + (BODY_HW - FACE_HW) / 2);
-    const strip = add(new RoundedBoxGeometry(0.13, 8.6, 0.06, 2, 0.03), trimMaterial);
-    strip.position.set(x, 1.6, PANEL_Z + 0.26);
-    strip.castShadow = false;
-  }
-  add(new RoundedBoxGeometry(2 * BODY_HW, 0.62, 1.4, 3, 0.16), blackGloss).position.set(0, 6.08, PANEL_Z - 0.4);
-  const crownMaterial = track(
-    new MeshStandardMaterial({ color: 0x1a0508, roughness: 0.25, emissive: CROWN_IDLE, emissiveIntensity: 0.8 }),
-  );
-  const crownLens = add(new RoundedBoxGeometry(6.8, 0.24, 0.08, 2, 0.04), crownMaterial);
-  crownLens.position.set(0, 6.08, PANEL_Z + 0.31);
-  crownLens.castShadow = false;
+  const addScrew = (parent: Object3D, x: number, z: number, radius = mm(2.6)) => {
+    const head = new Mesh(track(new CylinderGeometry(radius, radius * 1.06, mm(1.3), 18)), mats.screwMetal);
+    head.position.set(x, mm(0.65), z);
+    head.castShadow = true;
+    parent.add(head);
+    for (const turn of [0.35, 0.35 + Math.PI / 2]) {
+      const groove = new Mesh(track(new PlaneGeometry(radius * 1.35, radius * 0.24)), mats.interiorBlack);
+      groove.rotation.set(-Math.PI / 2, 0, turn);
+      groove.position.set(x, mm(1.32), z);
+      parent.add(groove);
+    }
+  };
 
-  // 上部パネル: バックライト付きの絵 + 枠 + ガラス
-  add(new RoundedBoxGeometry(2 * FACE_HW, ART_H + 0.3, 0.2, 2, 0.05), blackGloss).position.set(0, ART_Y, PANEL_Z - 0.12);
-  // バックライトで光る絵は、照明計算もトーンマッピングも通さず元の色のまま出す
+  // --- Code-CAD GLB（OpenCASCADE 42 ノード）の読み込み ----------------------
+  const cadGroup = new Group();
+  shell.add(cadGroup);
+  const cadGeometries: BufferGeometry[] = [];
+  let cadLoaded = false;
+
+  new GLTFLoader().load(
+    cabinetCadUrl,
+    (gltf) => {
+      if (disposed) {
+        gltf.scene.traverse((obj) => {
+          const m = obj as Mesh;
+          if (!m.isMesh) return;
+          m.geometry.dispose();
+          const list = Array.isArray(m.material) ? m.material : [m.material];
+          for (const mat of list) mat.dispose();
+        });
+        return;
+      }
+      bindCadMaterials(gltf.scene, mats);
+      gltf.scene.traverse((obj) => {
+        const m = obj as Mesh;
+        if (m.isMesh) cadGeometries.push(m.geometry);
+      });
+      cadGroup.add(gltf.scene);
+      cadLoaded = true;
+      renderer.shadowMap.needsUpdate = true;
+      requestRender();
+    },
+    undefined,
+    (err) => {
+      console.warn('Failed to load CAD cabinet GLB:', err);
+    },
+  );
+
+  // --- Zone 2: 上部バックライトパネル（panel.png 2.105:1 厳密収容） ---------
+  const up = CABINET_SPEC.upperPanel;
   const artMaterial = track(new MeshBasicMaterial({ color: 0xffffff, toneMapped: false }));
   const setArt = (texture: Texture) => {
     artMaterial.map = texture;
@@ -968,97 +459,171 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
       requestRender();
     });
   }
-  const art = add(new PlaneGeometry(ART_W, ART_H), artMaterial);
-  art.position.set(0, ART_Y, PANEL_Z);
-  art.castShadow = false;
-  add(frameRing(ART_W, ART_H, 0.1, 0.12, 0.06), gold).position.set(0, ART_Y, PANEL_Z);
-  const artGlass = add(new PlaneGeometry(ART_W, ART_H), glass);
-  artGlass.position.set(0, ART_Y, PANEL_Z + 0.03);
-  artGlass.castShadow = false;
-  artGlass.receiveShadow = false;
+  const upperArt = add(new PlaneGeometry(mm(up.artWidth), mm(up.artHeight)), artMaterial);
+  upperArt.position.set(0, mm(up.centerY), mm(up.frontZ));
+  upperArt.castShadow = false;
+  const upperGlass = add(new PlaneGeometry(mm(up.artWidth), mm(up.artHeight)), mats.antiGlareGlass);
+  upperGlass.position.set(0, mm(up.centerY), mm(up.glassZ));
+  upperGlass.castShadow = false;
+  upperGlass.receiveShadow = false;
 
-  // リールパネル（窓あきの化粧板）
+  // --- Zone 3: リール化粧フェイスプレート・窓ガラス・5 ラインランプ・告知窓 ---
+  const rz = CABINET_SPEC.reelZone;
   {
+    const y0 = mm(rz.yBot);
+    const y1 = mm(rz.yTop);
     const shape = new Shape();
-    roundedRect(shape, -FACE_HW, REEL_PANEL_Y0, 2 * FACE_HW, REEL_PANEL_Y1 - REEL_PANEL_Y0, 0.06);
-    const hole = new Path();
+    roundedRect(shape, -FACE_HW, y0, 2 * FACE_HW, y1 - y0, mm(3.0));
+    // リール窓穴（CAD クロム枠 z=25.5..30.6 の内縁に綺麗に隠れるサイズ）
+    const windowHole = new Path();
     roundedRect(
-      hole,
-      -WINDOW_HW - WINDOW_FLARE,
-      -WINDOW_HH - WINDOW_FLARE,
-      2 * (WINDOW_HW + WINDOW_FLARE),
-      2 * (WINDOW_HH + WINDOW_FLARE),
-      0.08,
+      windowHole,
+      -WINDOW_OUTER_HW,
+      -WINDOW_OUTER_HH,
+      2 * WINDOW_OUTER_HW,
+      2 * WINDOW_OUTER_HH,
+      mm(4.0),
     );
-    shape.holes.push(hole);
-    const geometry = new ExtrudeGeometry(shape, { depth: 0.14, bevelEnabled: false, curveSegments: 8 });
-    projectUv(geometry, -FACE_HW, REEL_PANEL_Y0, 2 * FACE_HW, REEL_PANEL_Y1 - REEL_PANEL_Y0);
-    const material = track(
+    shape.holes.push(windowHole);
+    // 左下スモーク告知窓のくり抜き穴
+    const nw = rz.noticeWindow;
+    const noticeHole = new Path();
+    roundedRect(
+      noticeHole,
+      mm(nw.x - nw.width / 2),
+      mm(nw.y - nw.height / 2),
+      mm(nw.width),
+      mm(nw.height),
+      mm(3.0),
+    );
+    shape.holes.push(noticeHole);
+
+    const depth = mm(1.6);
+    const geometry = new ExtrudeGeometry(shape, { depth, bevelEnabled: false, curveSegments: 8 });
+    projectUv(geometry, -FACE_HW, y0, 2 * FACE_HW, y1 - y0);
+    const faceMat = track(
       new MeshPhysicalMaterial({
-        map: track(reelPanelTexture()),
-        roughness: 0.3,
-        metalness: 0.15,
-        clearcoat: 1,
-        clearcoatRoughness: 0.06,
+        map: track(createReelFaceplateTexture()),
+        roughness: 0.28,
+        metalness: 0.2,
+        clearcoat: 0.95,
+        clearcoatRoughness: 0.07,
       }),
     );
-    add(geometry, material).position.z = PANEL_Z - 0.14;
+    const faceplate = add(geometry, faceMat);
+    faceplate.position.z = PANEL_Z - depth;
+    faceplate.castShadow = false;
   }
-  add(windowRecess(), recessMaterial);
-  add(
-    frameRing(2 * (WINDOW_HW + WINDOW_FLARE), 2 * (WINDOW_HH + WINDOW_FLARE), 0.09, 0.1, 0.08),
-    chrome,
-  ).position.z = PANEL_Z;
-  const reelBack = add(new PlaneGeometry(2 * WINDOW_HW + 0.6, 2 * WINDOW_HH + 0.6), interior);
-  reelBack.position.z = -0.55;
+
+  // リール奥の完全遮光背板（21 コマドラム半径 159.4mm より後ろへ逃がす）
+  const reelBack = add(
+    new PlaneGeometry(2 * WINDOW_OUTER_HW + mm(18), 2 * WINDOW_OUTER_HH + mm(18)),
+    mats.interiorBlack,
+  );
+  reelBack.position.z = -mm(335);
   reelBack.castShadow = false;
   reelBack.receiveShadow = false;
+
+  // リール窓ガラス（わずかに反射を足す保護アクリル）
   const windowGlass = add(
-    new PlaneGeometry(2 * (WINDOW_HW + WINDOW_FLARE), 2 * (WINDOW_HH + WINDOW_FLARE)),
-    glass,
+    new PlaneGeometry(2 * WINDOW_OUTER_HW, 2 * WINDOW_OUTER_HH),
+    mats.antiGlareGlass,
   );
-  windowGlass.position.z = PANEL_Z - 0.03;
+  windowGlass.position.z = mm(rz.glassZ);
   windowGlass.castShadow = false;
   windowGlass.receiveShadow = false;
 
-  // 告知ランプ（窓の左）
-  let noticeHalo: MeshBasicMaterial | null = null;
-  const noticeMaterial = track(
-    new MeshPhysicalMaterial({
-      color: 0x3a2a12,
-      roughness: 0.18,
-      clearcoat: 1,
-      clearcoatRoughness: 0.05,
-      emissive: NOTICE_ON,
-      emissiveIntensity: 0,
+  // 5 ライン有効ラインランプ（左右計 10 個のファセット宝石インジケータ）
+  interface PaylineJewel {
+    lineGroup: number;
+    material: MeshPhysicalMaterial;
+    color: Color;
+  }
+  const paylineJewels: PaylineJewel[] = [];
+  const jewelGeom = track(new CylinderGeometry(mm(3.4), mm(4.2), mm(2.4), 8));
+  jewelGeom.rotateX(Math.PI / 2);
+  const collarGeom = track(new CylinderGeometry(mm(4.9), mm(5.1), mm(1.6), 16));
+  collarGeom.rotateX(Math.PI / 2);
+  rz.paylineYs.forEach((yMm, idx) => {
+    const lineGroup = rz.paylineLineIndices[idx] ?? 1;
+    const baseColor = PAYLINE_COLORS[lineGroup] ?? PAYLINE_COLORS[1]!;
+    for (const side of [-1, 1]) {
+      const cx = mm(side * rz.paylineX);
+      const cy = mm(yMm);
+      const collar = new Mesh(collarGeom, mats.darkAnodized);
+      collar.position.set(cx, cy, PANEL_Z + mm(0.7));
+      shell.add(collar);
+      const jMat = track(
+        new MeshPhysicalMaterial({
+          color: baseColor.clone().multiplyScalar(0.18),
+          roughness: 0.14,
+          clearcoat: 1.0,
+          clearcoatRoughness: 0.05,
+          emissive: baseColor.clone(),
+          emissiveIntensity: 0.05,
+        }),
+      );
+      const gem = new Mesh(jewelGeom, jMat);
+      gem.position.set(cx, cy, PANEL_Z + mm(1.7));
+      shell.add(gem);
+      paylineJewels.push({ lineGroup, material: jMat, color: baseColor });
+    }
+  });
+
+  // スモーク埋込告知窓（左下: 消灯時は漆黒スモーク、点灯時に CHANCE! が浮き上がる）
+  const nw = rz.noticeWindow;
+  const noticeBack = add(new PlaneGeometry(mm(nw.width), mm(nw.height)), mats.interiorBlack);
+  noticeBack.position.set(mm(nw.x), mm(nw.y), mm(21.5));
+  noticeBack.castShadow = false;
+  const noticeGraphicTex = track(createNoticeGraphicTexture());
+  const noticeGraphicMat = track(
+    new MeshBasicMaterial({
+      map: noticeGraphicTex,
+      color: new Color(0xffffff),
+      transparent: true,
+      opacity: 0,
+      toneMapped: false,
+      depthWrite: false,
     }),
   );
-  {
-    const x = -(WINDOW_HW + WINDOW_FLARE + (FACE_HW - WINDOW_HW - WINDOW_FLARE) / 2) - 0.02;
-    const lens = add(new SphereGeometry(0.34, 40, 24), noticeMaterial);
-    lens.scale.z = 0.4;
-    lens.position.set(x, 0.95, PANEL_Z);
-    const ring = add(new TorusGeometry(0.37, 0.05, 16, 48), chrome);
-    ring.position.set(x, 0.95, PANEL_Z + 0.01);
-    noticeHalo = makeHalo(2.2, shell);
-    haloMeshes.get(noticeHalo)!.position.set(x, 0.95, PANEL_Z + 0.16);
-  }
-  // 化粧板を留めるビス（四隅）
-  {
-    const face = new Group();
-    face.rotation.x = Math.PI / 2; // 入れ物の y 軸を手前（+z）へ向ける
-    face.position.z = PANEL_Z;
-    shell.add(face);
-    for (const sx of [-1, 1]) {
-      for (const y of [REEL_PANEL_Y1 - 0.16, REEL_PANEL_Y0 + 0.16]) addScrew(face, sx * (FACE_HW - 0.16), -y);
-    }
-  }
-  // リールのバックライトが窓の面取りと枠へ漏れる光
-  const windowGlow = new PointLight(0xfff0d8, 2.2, 3.2, 1.6);
-  windowGlow.position.set(0, 0, 0.75);
+  const noticeGraphic = add(new PlaneGeometry(mm(nw.width - 2.5), mm(nw.height - 2.5)), noticeGraphicMat);
+  noticeGraphic.position.set(mm(nw.x), mm(nw.y), mm(24.8));
+  noticeGraphic.renderOrder = 4;
+  noticeGraphic.castShadow = false;
+  noticeGraphic.receiveShadow = false;
+  // スモークアクリル窓カバー（消灯時の深いツヤ黒。depthWrite を切って背後の CHANCE! グラフィックの深度棄却を防ぐ）
+  const noticeSmokeMat = track(
+    new MeshPhysicalMaterial({
+      color: 0x060608,
+      roughness: 0.08,
+      metalness: 0.05,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
+      transparent: true,
+      opacity: 0.94,
+      depthWrite: false,
+    }),
+  );
+  const noticeSmoke = add(new PlaneGeometry(mm(nw.width), mm(nw.height)), noticeSmokeMat);
+  noticeSmoke.position.set(mm(nw.x), mm(nw.y), mm(nw.frontZ + 0.3));
+  noticeSmoke.renderOrder = 2;
+  noticeSmoke.castShadow = false;
+  noticeSmoke.receiveShadow = false;
+
+  const noticeHalo = makeHalo(mm(86), shell);
+  haloMeshes.get(noticeHalo)!.position.set(mm(nw.x), mm(nw.y), mm(nw.frontZ + 2.2));
+  haloMeshes.get(noticeHalo)!.renderOrder = 1;
+  const noticeLight = new PointLight(0xffb830, 0, mm(180), 1.6);
+  noticeLight.position.set(mm(nw.x), mm(nw.y), mm(nw.frontZ + 14));
+  shell.add(noticeLight);
+
+  // リール窓からの漏れ光
+  const windowGlow = new PointLight(0xfff0d8, 1.85, mm(175), 1.5);
+  windowGlow.position.set(0, 0, PANEL_Z + mm(18));
   shell.add(windowGlow);
 
-  // 表示器（状態ランプ + CREDIT / WIN の 7 セグ）
+  // --- Zone 4: スモークアクリル状態＆7 セグ表示バイザー ---------------------
+  const dv = CABINET_SPEC.displayVisor;
   const displayCanvas = document.createElement('canvas');
   displayCanvas.width = DISPLAY_PX_W;
   displayCanvas.height = DISPLAY_PX_H;
@@ -1067,225 +632,368 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
   displayTexture.colorSpace = SRGBColorSpace;
   displayTexture.anisotropy = 8;
   const displayMaterial = track(new MeshBasicMaterial({ map: displayTexture, toneMapped: false }));
-  const display = add(new PlaneGeometry(DISPLAY_W, DISPLAY_H), displayMaterial);
-  display.position.set(0, DISPLAY_Y, PANEL_Z + 0.004);
-  display.castShadow = false;
-  add(frameRing(DISPLAY_W, DISPLAY_H, 0.05, 0.05, 0.05), chrome).position.set(0, DISPLAY_Y, PANEL_Z);
+  const displayMesh = add(new PlaneGeometry(mm(dv.width), mm(dv.height)), displayMaterial);
+  displayMesh.position.set(0, mm(dv.centerY), mm(dv.frontZ));
+  displayMesh.castShadow = false;
+  const displayGlass = add(new PlaneGeometry(mm(dv.width), mm(dv.height)), mats.antiGlareGlass);
+  displayGlass.position.set(0, mm(dv.centerY), mm(dv.frontZ + 0.7));
+  displayGlass.castShadow = false;
+  displayGlass.receiveShadow = false;
 
-  // 下パネル（見えるのは上端だけ）
-  const lowerMaterial = track(
-    new MeshPhysicalMaterial({ color: 0x3a0a12, roughness: 0.35, clearcoat: 1, clearcoatRoughness: 0.1 }),
-  );
-  add(new RoundedBoxGeometry(2 * FACE_HW, 2.6, 0.2, 2, 0.05), lowerMaterial).position.set(0, -6.85, 0.6);
-  add(new RoundedBoxGeometry(2 * FACE_HW + 0.1, 0.1, 0.12, 2, 0.04), gold).position.set(0, -5.56, 0.72);
+  // --- Zone 5: 操作部可動メカ（ストップ 3 基 / レバー / BET / 精算 / ビス） -
+  const cd = CABINET_SPEC.controlDeck;
 
-  // --- 操作部 -------------------------------------------------------------
-  add(deckGeometry(), deckMaterial);
-  // ストップボタンの化粧板（ヘアライン仕上げ・クロムの縁・四隅にビス）
-  const PLATE_W = 4.5;
-  const PLATE_D = 0.92;
+  // ストッププレート四隅の極小十字ビス（プレート上面は法線方向 +3.0 mm）
   {
-    const plate = onSurface(deckSurface(SHELF_B, FACE_B, 0.52, 0), 0.004);
+    const plate = onSurface(deckSurfaceMm(cd.shelfB, cd.faceB, cd.stopPlate.s, 0), mm(3.0));
     shell.add(plate);
-    add(new RoundedBoxGeometry(PLATE_W, 0.03, PLATE_D, 2, 0.014), brushed, plate).position.y = 0.015;
-    const rim = add(frameRing(PLATE_W - 0.02, PLATE_D - 0.02, 0.045, 0.05, 0.05), satin, plate);
-    rim.rotation.x = -Math.PI / 2;
+    const sxOff = mm(cd.stopPlate.width / 2 - 7.5);
+    const szOff = mm(cd.stopPlate.depth / 2 - 7.0);
     for (const sx of [-1, 1]) {
-      for (const sz of [-1, 1]) addScrew(plate, sx * (PLATE_W / 2 - 0.14), sz * (PLATE_D / 2 - 0.14), 0.04);
+      for (const sz of [-1, 1]) addScrew(plate, sx * sxOff, sz * szOff, mm(2.1));
     }
   }
 
   interface Pressable {
-    /** 押すと沈む部分 */
     cap: Object3D;
     restY: number;
     travel: number;
   }
   const pressables: Partial<Record<ControlId, Pressable>> = {};
-  /** DOM を重ねるための目印（中心になる Object3D と、画面上の半幅・半高に当たるワールド長） */
   const anchorTargets: Partial<Record<ControlId, { object: Object3D; halfW: number; halfH: number }>> = {};
 
-  // ストップボタン 3 個: クロムの台座 → 照光リング → 天面がわずかに凹んだ乳白のキャップ
+  // ストップボタン 3 基（CAD 座: 法線方向 +2.2 mm, 直径 36 mm 内に Ø34 mm クロムカラーを格納）
   const stopMaterials: MeshPhysicalMaterial[] = [];
   const stopRingMaterials: MeshStandardMaterial[] = [];
   const stopHalos: MeshBasicMaterial[] = [];
   const stopBezelProfile = [
-    new Vector2(0.45, 0),
-    new Vector2(0.45, 0.04),
-    new Vector2(0.43, 0.085),
-    new Vector2(0.39, 0.115),
-    new Vector2(0.35, 0.12),
-    new Vector2(0.335, 0.09),
-    new Vector2(0.335, 0),
+    new Vector2(mm(17.0), 0),
+    new Vector2(mm(17.0), mm(1.8)),
+    new Vector2(mm(16.2), mm(4.2)),
+    new Vector2(mm(14.8), mm(5.6)),
+    new Vector2(mm(13.5), mm(5.8)),
+    new Vector2(mm(13.2), mm(4.2)),
+    new Vector2(mm(13.2), 0),
   ];
   const stopCapProfile = [
-    new Vector2(0.29, 0),
-    new Vector2(0.29, 0.15),
-    new Vector2(0.278, 0.185),
-    new Vector2(0.25, 0.202),
-    new Vector2(0.2, 0.2),
-    new Vector2(0.1, 0.186),
-    new Vector2(0, 0.18),
+    new Vector2(mm(12.8), 0),
+    new Vector2(mm(12.8), mm(7.2)),
+    new Vector2(mm(12.1), mm(9.0)),
+    new Vector2(mm(10.8), mm(9.8)),
+    new Vector2(mm(8.0), mm(9.4)),
+    new Vector2(mm(4.0), mm(8.5)),
+    new Vector2(0, mm(8.2)),
   ];
-  for (let reel = 0; reel < REEL_COUNT; reel++) {
-    const button = onSurface(deckSurface(SHELF_B, FACE_B, 0.52, reelX(reel) * 0.82), 0.034);
+  cd.stopButtons.xs.forEach((xMm, reel) => {
+    const button = onSurface(deckSurfaceMm(cd.shelfB, cd.faceB, cd.stopButtons.s, xMm), mm(2.2));
     shell.add(button);
-    add(new LatheGeometry(stopBezelProfile, 56), chrome, button);
-    const ringMaterial = track(
-      new MeshStandardMaterial({ color: 0x0c0c10, roughness: 0.4, emissive: STOP_LIT, emissiveIntensity: 0 }),
+    add(new LatheGeometry(stopBezelProfile, 56), mats.mirrorChrome, button);
+    const ringMat = track(
+      new MeshStandardMaterial({ color: 0x101218, roughness: 0.32, emissive: STOP_LIT, emissiveIntensity: 0 }),
     );
-    stopRingMaterials.push(ringMaterial);
-    const ring = add(new CylinderGeometry(0.33, 0.33, 0.1, 48, 1, true), ringMaterial, button);
-    ring.position.y = 0.05;
+    stopRingMaterials.push(ringMat);
+    const ring = add(new CylinderGeometry(mm(13.1), mm(13.1), mm(5.0), 48, 1, true), ringMat, button);
+    ring.position.y = mm(2.6);
     ring.castShadow = false;
-    const material = track(
+    const capMat = track(
       new MeshPhysicalMaterial({
-        color: 0xb4bcc8,
-        roughness: 0.2,
-        clearcoat: 1,
+        color: 0xbac3d0,
+        roughness: 0.16,
+        clearcoat: 1.0,
         clearcoatRoughness: 0.04,
-        emissive: STOP_IDLE,
-        emissiveIntensity: 1,
+        emissive: STOP_IDLE.clone(),
+        emissiveIntensity: 0.9,
         side: DoubleSide,
       }),
     );
-    stopMaterials.push(material);
-    const cap = add(new LatheGeometry(stopCapProfile, 56), material, button);
-    cap.position.y = 0.07;
-    const stopHalo = makeHalo(1.5, button);
+    stopMaterials.push(capMat);
+    const cap = add(new LatheGeometry(stopCapProfile, 56), capMat, button);
+    cap.position.y = mm(3.2);
+    const stopHalo = makeHalo(mm(66), button);
     haloMeshes.get(stopHalo)!.rotation.x = -Math.PI / 2;
-    haloMeshes.get(stopHalo)!.position.y = 0.3;
+    haloMeshes.get(stopHalo)!.position.y = mm(13.5);
     stopHalo.color.copy(STOP_LIT);
     stopHalos.push(stopHalo);
     const id = `stop${reel}` as ControlId;
-    pressables[id] = { cap, restY: 0.07, travel: 0.07 };
-    anchorTargets[id] = { object: cap, halfW: 0.46, halfH: 0.46 };
-  }
+    pressables[id] = { cap, restY: mm(3.2), travel: mm(3.4) };
+    anchorTargets[id] = { object: cap, halfW: mm(21), halfH: mm(21) };
+  });
 
-  // レバー（左）。握り玉が手前上へ伸び、叩くと下へ倒れて戻る
+  // スタートレバー（左端: タカデン JSL / LB-30 実機準拠。Ø30mm 玉・全突出長 約 42.5mm・水平 +13.6° 上向き）
   const leverRingMaterial = track(
-    new MeshStandardMaterial({ color: 0x1a0d04, roughness: 0.3, emissive: BET_LIT, emissiveIntensity: 0 }),
+    new MeshStandardMaterial({ color: 0x1c0f06, roughness: 0.28, emissive: BET_LIT, emissiveIntensity: 0 }),
   );
   const leverPivot = new Group();
-  const LEVER_REST = -0.62;
+  // デッキ前面法線（仰角 27.3°）から local +Z 方向へ +13.7° 倒し、ワールド基準で水平より +13.6° 上向きに構える
+  const LEVER_REST = 0.24;
   {
-    const lever = onSurface(deckSurface(SHELF_B, FACE_B, 0.5, -3.25), 0.004);
+    const lever = onSurface(deckSurfaceMm(cd.shelfB, cd.faceB, cd.lever.s, cd.lever.x), 0);
     shell.add(lever);
-    // 台座（すり鉢状のクロム）と、軸の根元を覆う蛇腹のゴム
     const baseProfile = [
-      new Vector2(0.4, 0),
-      new Vector2(0.4, 0.03),
-      new Vector2(0.36, 0.075),
-      new Vector2(0.27, 0.1),
-      new Vector2(0.23, 0.085),
-      new Vector2(0.21, 0.03),
+      new Vector2(mm(cd.lever.baseDiameter / 2), 0),
+      new Vector2(mm(cd.lever.baseDiameter / 2), mm(1.4)),
+      new Vector2(mm(15.2), mm(3.4)),
+      new Vector2(mm(11.8), mm(4.4)),
+      new Vector2(mm(10.0), mm(3.8)),
+      new Vector2(mm(9.0), mm(1.2)),
     ];
-    add(new LatheGeometry(baseProfile, 56), chrome, lever);
-    const ring = add(new TorusGeometry(0.31, 0.022, 12, 56), leverRingMaterial, lever);
+    add(new LatheGeometry(baseProfile, 56), mats.mirrorChrome, lever);
+    const ring = add(new TorusGeometry(mm(13.4), mm(1.0), 12, 56), leverRingMaterial, lever);
     ring.rotation.x = Math.PI / 2;
-    ring.position.y = 0.092;
+    ring.position.y = mm(4.0);
     ring.castShadow = false;
     const bootProfile = [
-      new Vector2(0.21, 0.02),
-      new Vector2(0.2, 0.07),
-      new Vector2(0.16, 0.09),
-      new Vector2(0.17, 0.12),
-      new Vector2(0.12, 0.14),
-      new Vector2(0.13, 0.17),
-      new Vector2(0.075, 0.19),
+      new Vector2(mm(9.0), mm(1.0)),
+      new Vector2(mm(8.6), mm(2.8)),
+      new Vector2(mm(6.8), mm(4.0)),
+      new Vector2(mm(7.3), mm(5.2)),
+      new Vector2(mm(5.4), mm(6.4)),
+      new Vector2(mm(5.8), mm(7.3)),
+      new Vector2(mm(4.4), mm(8.2)),
     ];
-    const bootMaterial = track(new MeshStandardMaterial({ color: 0x1e1e21, roughness: 0.8, side: DoubleSide }));
-    add(new LatheGeometry(bootProfile, 40), bootMaterial, lever);
-    leverPivot.position.y = 0.08;
+    const bootMat = track(
+      new MeshStandardMaterial({ color: 0x1b1c20, roughness: 0.85, metalness: 0, side: DoubleSide }),
+    );
+    add(new LatheGeometry(bootProfile, 40), bootMat, lever);
+    leverPivot.position.y = mm(3.0);
     leverPivot.rotation.x = LEVER_REST;
     lever.add(leverPivot);
-    add(new CylinderGeometry(0.045, 0.06, 0.86, 28), chrome, leverPivot).position.y = 0.45;
-    add(new CylinderGeometry(0.09, 0.075, 0.08, 28), chrome, leverPivot).position.y = 0.84;
-    const knobMaterial = track(
-      new MeshPhysicalMaterial({ color: 0x202024, roughness: 0.18, clearcoat: 1, clearcoatRoughness: 0.03 }),
+    // 太く短い実機クロムシャフト（直径 7.6〜8.6 mm、露出首長 約 5〜6 mm）
+    add(new CylinderGeometry(mm(3.8), mm(4.3), mm(14.0), 28), mats.mirrorChrome, leverPivot).position.y = mm(10.0);
+    add(new CylinderGeometry(mm(5.8), mm(4.4), mm(3.0), 28), mats.mirrorChrome, leverPivot).position.y = mm(15.5);
+    const knobMat = track(
+      new MeshPhysicalMaterial({
+        color: 0x1c1d22,
+        roughness: 0.14,
+        metalness: 0.08,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.025,
+      }),
     );
-    const knob = add(new SphereGeometry(0.25, 48, 32), knobMaterial, leverPivot);
-    knob.position.y = 1.04;
-    anchorTargets.lever = { object: knob, halfW: 0.42, halfH: 0.52 };
-    // 銘板
-    const tag = new Mesh(
-      track(new PlaneGeometry(0.56, 0.16)),
+    const knob = add(new SphereGeometry(mm(cd.lever.knobDiameter / 2), 48, 32), knobMat, leverPivot);
+    knob.scale.set(1, 0.96, 1);
+    knob.position.y = mm(24.5);
+    anchorTargets.lever = { object: knob, halfW: mm(19), halfH: mm(20) };
+
+    const startTag = new Mesh(
+      track(new PlaneGeometry(mm(26), mm(7.5))),
       track(
         new MeshBasicMaterial({
-          map: track(labelTexture('START', 256, 72, '#c9ccd4', '800 50px "Arial Narrow", Arial, sans-serif')),
+          map: track(createLabelTexture('START', 256, 72, '#cfd3dc', '800 50px "Arial Narrow", Arial, sans-serif')),
           transparent: true,
           depthWrite: false,
         }),
       ),
     );
-    tag.rotation.x = -Math.PI / 2;
-    tag.position.set(0, 0.006, 0.5);
-    lever.add(tag);
+    startTag.rotation.x = -Math.PI / 2;
+    startTag.position.set(0, mm(0.4), mm(23.0));
+    lever.add(startTag);
   }
 
-  // BET ボタン（棚の左）と投入口（棚の右）
+  // MAX BET（大型照光） + 1-BET（小型照光） + 精算（クロム） + 投入口 LED（上段棚 +0 mm）
   const betMaterial = track(
     new MeshPhysicalMaterial({
-      // 橙の半透明キャップ。地色が白に近いと、点灯時に拡散光が発光色を上回って桃色に飛ぶ
-      color: 0xc88a50,
-      roughness: 0.25,
-      clearcoat: 1,
-      clearcoatRoughness: 0.06,
-      emissive: BET_LIT,
+      color: 0xc98444,
+      roughness: 0.22,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.05,
+      emissive: BET_LIT.clone(),
       emissiveIntensity: 0,
+    }),
+  );
+  const oneBetMaterial = track(
+    new MeshPhysicalMaterial({
+      color: 0xb67b42,
+      roughness: 0.24,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.06,
+      emissive: BET_LIT.clone(),
+      emissiveIntensity: 0.08,
     }),
   );
   let betHalo: MeshBasicMaterial;
   {
-    const bet = onSurface(deckSurface(SHELF_A, SHELF_B, 0.55, -2.75), 0.004);
+    // MAX BET
+    const mb = cd.maxBet;
+    const bet = onSurface(deckSurfaceMm(cd.shelfA, cd.shelfB, mb.s, mb.x), 0);
     shell.add(bet);
-    add(new RoundedBoxGeometry(1.3, 0.1, 0.78, 3, 0.045), chrome, bet).position.y = 0.05;
-    const cap = add(new RoundedBoxGeometry(1.08, 0.2, 0.56, 4, 0.08), betMaterial, bet);
-    cap.position.y = 0.15;
-    const labelMaterial = track(
-      new MeshBasicMaterial({
-        map: track(labelTexture('MAX BET', 512, 160, '#1a0d02', '900 92px "Arial Narrow", Arial, sans-serif')),
-        transparent: true,
-        depthWrite: false,
-      }),
+    add(new RoundedBoxGeometry(mm(mb.width), mm(4.8), mm(mb.depth), 3, mm(2.0)), mats.mirrorChrome, bet).position.y =
+      mm(2.4);
+    const cap = add(
+      new RoundedBoxGeometry(mm(mb.width - 8), mm(9.0), mm(mb.depth - 7), 4, mm(3.2)),
+      betMaterial,
+      bet,
     );
-    const label = add(new PlaneGeometry(0.86, 0.27), labelMaterial, cap);
-    label.rotation.x = -Math.PI / 2;
-    label.position.y = 0.101;
-    label.castShadow = false;
-    label.receiveShadow = false;
-    betHalo = makeHalo(2.0, bet);
-    haloMeshes.get(betHalo)!.rotation.x = -Math.PI / 2;
-    haloMeshes.get(betHalo)!.position.y = 0.3;
-    betHalo.color.copy(BET_LIT);
-    pressables.bet = { cap, restY: 0.15, travel: 0.06 };
-    anchorTargets.bet = { object: cap, halfW: 0.66, halfH: 0.32 };
-
-    const slot = onSurface(deckSurface(SHELF_A, SHELF_B, 0.55, 2.85), 0.004);
-    shell.add(slot);
-    add(new RoundedBoxGeometry(1.56, 0.07, 0.8, 3, 0.03), brushed, slot).position.y = 0.035;
-    add(new RoundedBoxGeometry(0.96, 0.06, 0.2, 3, 0.025), chrome, slot).position.set(-0.14, 0.09, -0.06);
-    const slit = add(new RoundedBoxGeometry(0.82, 0.012, 0.06, 1, 0.005), interior, slot);
-    slit.position.set(-0.14, 0.122, -0.06);
-    slit.castShadow = false;
-    add(new CylinderGeometry(0.11, 0.125, 0.1, 32), chrome, slot).position.set(0.56, 0.11, -0.04);
-    for (const sx of [-1, 1]) addScrew(slot.children[0]!, sx * 0.68, 0.3, 0.035);
-    const medal = new Mesh(
-      track(new PlaneGeometry(0.9, 0.13)),
+    cap.position.y = mm(6.8);
+    const mbLabel = add(
+      new PlaneGeometry(mm(mb.width - 14), mm(mb.depth - 12)),
       track(
         new MeshBasicMaterial({
-          map: track(labelTexture('INSERT MEDAL', 512, 74, '#1b1d22', '800 52px "Arial Narrow", Arial, sans-serif')),
+          map: track(createLabelTexture('MAX BET', 512, 160, '#1c0c02', '900 92px "Arial Narrow", Arial, sans-serif')),
+          transparent: true,
+          depthWrite: false,
+        }),
+      ),
+      cap,
+    );
+    mbLabel.rotation.x = -Math.PI / 2;
+    mbLabel.position.y = mm(4.6);
+    mbLabel.castShadow = false;
+    mbLabel.receiveShadow = false;
+    betHalo = makeHalo(mm(88), bet);
+    haloMeshes.get(betHalo)!.rotation.x = -Math.PI / 2;
+    haloMeshes.get(betHalo)!.position.y = mm(13.5);
+    betHalo.color.copy(BET_LIT);
+    pressables.bet = { cap, restY: mm(6.8), travel: mm(2.8) };
+    anchorTargets.bet = { object: cap, halfW: mm(30), halfH: mm(16) };
+
+    // 1-BET
+    const ob = cd.oneBet;
+    const oneBet = onSurface(deckSurfaceMm(cd.shelfA, cd.shelfB, ob.s, ob.x), 0);
+    shell.add(oneBet);
+    add(new RoundedBoxGeometry(mm(ob.width), mm(4.4), mm(ob.depth), 3, mm(1.8)), mats.satinChrome, oneBet).position.y =
+      mm(2.2);
+    const obCap = add(
+      new RoundedBoxGeometry(mm(ob.width - 6), mm(8.0), mm(ob.depth - 6), 3, mm(2.5)),
+      oneBetMaterial,
+      oneBet,
+    );
+    obCap.position.y = mm(6.0);
+    const obLabel = add(
+      new PlaneGeometry(mm(ob.width - 8), mm(ob.depth - 10)),
+      track(
+        new MeshBasicMaterial({
+          map: track(createLabelTexture('1 BET', 256, 128, '#1a0c02', '900 72px "Arial Narrow", Arial, sans-serif')),
+          transparent: true,
+          depthWrite: false,
+        }),
+      ),
+      obCap,
+    );
+    obLabel.rotation.x = -Math.PI / 2;
+    obLabel.position.y = mm(4.1);
+    obLabel.castShadow = false;
+
+    // 精算（PAYOUT）小型丸ボタン
+    const pb = cd.payoutBtn;
+    const payout = onSurface(deckSurfaceMm(cd.shelfA, cd.shelfB, pb.s, pb.x), 0);
+    shell.add(payout);
+    add(
+      new CylinderGeometry(mm(pb.diameter / 2), mm(pb.diameter / 2 + 1.2), mm(4.4), 32),
+      mats.mirrorChrome,
+      payout,
+    ).position.y = mm(2.2);
+    add(
+      new CylinderGeometry(mm(pb.diameter / 2 - 2.2), mm(pb.diameter / 2 - 2.0), mm(6.2), 32),
+      mats.satinChrome,
+      payout,
+    ).position.y = mm(3.6);
+    const pLabel = new Mesh(
+      track(new PlaneGeometry(mm(14), mm(6.5))),
+      track(
+        new MeshBasicMaterial({
+          map: track(createLabelTexture('精算', 192, 96, '#cfd4de', '800 58px "Hiragino Kaku Gothic ProN", sans-serif')),
           transparent: true,
           depthWrite: false,
         }),
       ),
     );
-    medal.rotation.x = -Math.PI / 2;
-    medal.position.set(-0.14, 0.072, 0.22);
-    slot.add(medal);
+    pLabel.rotation.x = -Math.PI / 2;
+    pLabel.position.set(0, mm(0.4), mm(14.5));
+    payout.add(pLabel);
   }
 
-  // --- リール --------------------------------------------------------------
+  // コイン投入口インジケータ LED（投入口タワー左脇に配置、INSERT 点滅連動）
+  const coinLedMat = track(
+    new MeshStandardMaterial({
+      color: 0x0b1f14,
+      roughness: 0.25,
+      emissive: new Color(0x36e67a),
+      emissiveIntensity: 0,
+    }),
+  );
+  {
+    const slotLed = onSurface(deckSurfaceMm(cd.shelfA, cd.shelfB, cd.coinSlot.s, cd.coinSlot.x - 27), mm(1.4));
+    shell.add(slotLed);
+    const ledBar = add(new RoundedBoxGeometry(mm(3.6), mm(2.4), mm(16.0), 2, mm(0.8)), coinLedMat, slotLed);
+    ledBar.castShadow = false;
+  }
+
+  // --- Zone 6: バックライト下パネル（オリジナル配当表＋消灯・点滅演出） ----
+  const lp = CABINET_SPEC.lowerPanel;
+  const lowerTex = track(createLowerPanelTexture(() => requestRender()));
+  const lowerPanelMat = track(
+    new MeshStandardMaterial({
+      color: 0x262834,
+      map: lowerTex,
+      emissive: new Color(0xffffff),
+      emissiveMap: lowerTex,
+      emissiveIntensity: 0.92,
+      roughness: 0.25,
+      metalness: 0.05,
+    }),
+  );
+  const lowerPanelMesh = add(new PlaneGeometry(mm(lp.width), mm(lp.height)), lowerPanelMat);
+  lowerPanelMesh.position.set(0, mm(lp.centerY), mm(lp.frontZ));
+  lowerPanelMesh.castShadow = false;
+  const lowerGlass = add(new PlaneGeometry(mm(lp.width), mm(lp.height)), mats.antiGlareGlass);
+  lowerGlass.position.set(0, mm(lp.centerY), mm(lp.glassZ));
+  lowerGlass.castShadow = false;
+  lowerGlass.receiveShadow = false;
+
+  // --- Zone 7: 下皿内部の銀色 3D パチスロメダル群（InstancedMesh） ----------
+  {
+    const tr = CABINET_SPEC.lowerTray;
+    const med = tr.medal;
+    const medalGeom = track(new CylinderGeometry(mm(med.diameter / 2), mm(med.diameter / 2), mm(med.thickness), 28));
+    // 安全配置座標（床 y=-444 mm、|x|<=114, z in [56, 94]、樋 |x|<=28.2 & z<=58.3 を厳密回避）
+    const placements: readonly [number, number, number, number, number][] = [
+      // [xMm, zMm, stackLayer, tiltX, tiltZ]
+      [-92, 62, 0, 0.0, 0.0],
+      [-70, 56, 0, 0.0, 0.0],
+      [-80, 78, 0, 0.0, 0.0],
+      [-55, 76, 0, 0.0, 0.0],
+      [-46, 94, 0, 0.0, 0.0],
+      [-20, 82, 0, 0.0, 0.0],
+      [4, 86, 0, 0.0, 0.0],
+      [26, 80, 0, 0.0, 0.0],
+      [48, 72, 0, 0.0, 0.0],
+      [68, 58, 0, 0.0, 0.0],
+      [88, 66, 0, 0.0, 0.0],
+      [76, 88, 0, 0.0, 0.0],
+      [54, 94, 0, 0.0, 0.0],
+      [-104, 84, 0, 0.0, 0.0],
+      // 2 段目（重なり・わずかな傾きで本物の光沢ランダム性を演出）
+      [-82, 66, 1, 0.05, -0.06],
+      [-64, 70, 1, -0.04, 0.07],
+      [-10, 86, 1, 0.06, 0.03],
+      [18, 84, 1, -0.05, -0.04],
+      [60, 70, 1, 0.04, -0.06],
+      [80, 74, 1, -0.06, 0.05],
+    ];
+    const inst = new InstancedMesh(medalGeom, mats.medalSilver, placements.length);
+    inst.castShadow = true;
+    inst.receiveShadow = true;
+    const m4 = new Matrix4();
+    const pos = new Vector3();
+    const quat = new Quaternion();
+    const scl = new Vector3(1, 1, 1);
+    const baseY = tr.floorInnerY + med.thickness * 0.52;
+    placements.forEach(([xMm, zMm, layer, rx, rzTilt], i) => {
+      pos.set(mm(xMm), mm(baseY + layer * med.thickness * 1.04), mm(zMm));
+      quat.setFromAxisAngle(new Vector3(1, 0, 0), rx).multiply(new Quaternion().setFromAxisAngle(new Vector3(0, 0, 1), rzTilt));
+      m4.compose(pos, quat, scl);
+      inst.setMatrixAt(i, m4);
+    });
+    inst.instanceMatrix.needsUpdate = true;
+    shell.add(inst);
+    // 下皿内部だけをごく局所的に照らす補助光（下パネルに光斑が映り込まない距離・高さに留める）
+    const trayLight = new PointLight(0xeaf2ff, 2.4, mm(135), 1.6);
+    trayLight.position.set(mm(20), mm(tr.frontRimTopY + 14), mm(tr.innerFrontZ - 14));
+    shell.add(trayLight);
+  }
+
+  // --- リールドラム 3 本 ---------------------------------------------------
   const drums: ReelDrum[] = [];
   for (let reel = 0; reel < REEL_COUNT; reel++) {
     const drum = createReelDrum({ lookOf: options.lookOf, width: REEL_WIDTH, onChange: () => requestRender() });
@@ -1294,29 +1002,29 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
     drums.push(drum);
   }
 
-  // --- 光 -----------------------------------------------------------------
-  // 拡散光の大半は環境（RoomEnvironment）から来る。主光源は面の向きの差と影を付ける分だけ
-  scene.add(new HemisphereLight(0xffffff, 0x1c1c26, 0.35));
-  const key = new DirectionalLight(0xfff2e0, 1.5);
+  // --- 光源 -----------------------------------------------------------------
+  scene.add(new HemisphereLight(0xf6f8ff, 0x3b4052, 0.58));
+  const key = new DirectionalLight(0xfff4e4, 1.38);
   key.castShadow = true;
   key.shadow.mapSize.set(2048, 2048);
-  key.shadow.camera.left = -6;
-  key.shadow.camera.right = 6;
-  key.shadow.camera.top = 9;
-  key.shadow.camera.bottom = -9;
-  key.shadow.camera.near = 1;
-  key.shadow.camera.far = 60;
-  key.shadow.bias = -0.0006;
-  key.shadow.normalBias = 0.02;
-  key.shadow.radius = 5;
+  key.shadow.camera.left = -7.5;
+  key.shadow.camera.right = 7.5;
+  key.shadow.camera.top = 10.5;
+  key.shadow.camera.bottom = -12.5;
+  key.shadow.camera.near = 2;
+  key.shadow.camera.far = 65;
+  key.shadow.bias = -0.0005;
+  key.shadow.normalBias = 0.018;
+  key.shadow.radius = 4;
   scene.add(key);
   scene.add(key.target);
 
-  // --- 状態 ---------------------------------------------------------------
-  let disposed = false;
-  let width = 0;
-  let height = 0;
-  let frames = 0;
+  const rim = new DirectionalLight(0xcce0ff, 0.48);
+  scene.add(rim);
+  scene.add(rim.target);
+
+  // --- 状態＆カメラ制御 -----------------------------------------------------
+  let cameraMode: CabinetCameraMode = 'full';
   let state: CabinetState = {
     credit: 0,
     win: 0,
@@ -1328,27 +1036,47 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
     flash: null,
   };
   let lastDisplayKey = '';
-  let rafId = 0;
-  let blinkTimer = 0;
-  /** 再生中の動き。true を返したら終了 */
   const animations = new Map<string, (now: number) => boolean>();
 
   const blinkOnAt = (now: number) => Math.floor(now / BLINK_MS) % 2 === 0;
 
+  const targetZ = () => (frames > 0 ? drumApothem(frames) : 3.16) + PANEL_Z;
+
+  const cameraGoalsFor = (mode: 'full' | 'play'): { pos: Vector3; look: Vector3 } => {
+    const tz = targetZ();
+    if (mode === 'play') {
+      const c = CABINET_SPEC.camera;
+      return {
+        pos: new Vector3(0, c.playZoomCenterY + c.playZoomRise + 0.5, tz + c.playZoomDistance + 2.8),
+        look: new Vector3(0, c.playZoomCenterY + 0.25, tz + mm(28)),
+      };
+    }
+    return {
+      pos: new Vector3(0, VIEW_CENTER_Y + CAMERA_RISE, tz + CAMERA_DISTANCE),
+      look: new Vector3(0, VIEW_CENTER_Y, tz),
+    };
+  };
+
   const applyLayout = () => {
-    const apothem = frames > 0 ? drumApothem(frames) : 3;
+    const apothem = frames > 0 ? drumApothem(frames) : 3.16;
     shell.position.z = apothem;
-    const targetZ = apothem + PANEL_Z;
-    camera.position.set(0, VIEW_CENTER_Y + CAMERA_RISE, targetZ + CAMERA_DISTANCE);
-    camera.lookAt(0, VIEW_CENTER_Y, targetZ);
-    key.position.set(-5, 13, targetZ + 15);
-    key.target.position.set(0, -3, targetZ);
+    const tz = apothem + PANEL_Z;
+    if (cameraMode !== 'inspect') {
+      const goal = cameraGoalsFor(cameraMode);
+      camera.position.copy(goal.pos);
+      camera.lookAt(goal.look);
+      controls.target.copy(goal.look);
+    }
+    key.position.set(-5.8, 14.5, tz + 17);
+    key.target.position.set(0, -2.5, tz);
     key.target.updateMatrixWorld();
+    rim.position.set(8.5, 6.5, tz + 13);
+    rim.target.position.set(0, -1.5, tz);
+    rim.target.updateMatrixWorld();
     scene.updateMatrixWorld(true);
     renderer.shadowMap.needsUpdate = true;
   };
 
-  /** 立体のボタンが画面に映る位置へ、透明な DOM ボタンを重ねる */
   const placeAnchors = () => {
     if (width === 0 || height === 0) return;
     camera.updateMatrixWorld();
@@ -1365,7 +1093,6 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
       edge.project(camera);
       const cx = ((center.x + 1) / 2) * width;
       const cy = ((1 - center.y) / 2) * height;
-      // その奥行きでの 1 コマあたりの画面 px
       const pxPerKoma = Math.abs(edge.x - center.x) * 0.5 * width;
       const hw = target.halfW * pxPerKoma;
       const hh = target.halfH * pxPerKoma;
@@ -1377,84 +1104,142 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
   };
 
   const applySize = () => {
-    // 描画バッファが大きくなりすぎないよう、長辺 4096px を上限に倍率を落とす
-    // 等倍（devicePixelRatio 1）の画面では 1.5 倍で描いて縮める。細い映り込みや印刷の線がちらつかない
     const ratio = Math.min(Math.max(window.devicePixelRatio || 1, 1.5), maxPixelRatio, 4096 / Math.max(width, height));
     renderer.setPixelRatio(ratio);
     renderer.setSize(width, height, false);
     composer.setPixelRatio(ratio);
     composer.setSize(width, height);
     camera.aspect = width / height;
+    const baseFovRad = (cabinetFovDeg() * Math.PI) / 180;
+    const targetAspect = VIEW_W / VIEW_H;
+    // 縦長の画面では横幅基準に FOV を広げて左右が切れないようにし、横長ステージでは全幅を自由鑑賞へ開放
+    const vFovRad =
+      camera.aspect < targetAspect
+        ? 2 * Math.atan(Math.tan(baseFovRad / 2) * (targetAspect / camera.aspect))
+        : baseFovRad;
+    camera.fov = (vFovRad * 180) / Math.PI;
     camera.updateProjectionMatrix();
     placeAnchors();
   };
 
+  const onControlsChange = () => {
+    if (cameraMode === 'inspect') requestRender();
+  };
+  controls.addEventListener('change', onControlsChange);
+
   const applyState = (now: number) => {
-    // 表示器は内容が変わったときだけ描き直す
-    const content: DisplayContent = { credit: state.credit, win: state.win, lamps: state.lamps, blinkOn: blinkOnAt(now) };
+    const blink = blinkOnAt(now);
+    const content: DisplayVisorContent = {
+      credit: state.credit,
+      win: state.win,
+      lamps: state.lamps,
+      blinkOn: blink,
+    };
     const nextKey = displayKey(content);
     if (nextKey !== lastDisplayKey) {
       lastDisplayKey = nextKey;
-      drawDisplay(displayCtx, content);
+      drawDisplayVisor(displayCtx, content);
       displayTexture.needsUpdate = true;
     }
+
+    // ストップボタン照光（青＝押下可、深紅＝待機/停止済）
     stopMaterials.forEach((material, reel) => {
       const lit = state.stopLit[reel] === true;
       material.emissive.copy(lit ? STOP_LIT : STOP_IDLE);
-      material.emissiveIntensity = lit ? 1.7 : 1;
-      stopRingMaterials[reel]!.emissiveIntensity = lit ? 3 : 0;
-      stopHalos[reel]!.opacity = lit ? 0.5 : 0;
+      material.emissiveIntensity = lit ? 1.65 : 0.85;
+      stopRingMaterials[reel]!.emissiveIntensity = lit ? 2.8 : 0.0;
+      stopHalos[reel]!.opacity = lit ? 0.48 : 0;
     });
-    const betLevel = state.betLit ? (blinkOnAt(now) ? 1.9 : 0.9) : 0.06;
+
+    // MAX BET / 1-BET / レバーリング / コイン投入口 LED
+    const betLevel = state.betLit ? (blink ? 1.85 : 0.85) : 0.06;
     betMaterial.emissiveIntensity = betLevel;
-    betHalo.opacity = state.betLit ? betLevel * 0.22 : 0;
-    leverRingMaterial.emissiveIntensity = state.leverLit ? 2.2 : 0;
-    // 告知ランプ: 点灯はゆっくり脈打ち、虹は色相を回す
-    if (noticeHalo) {
-      noticeHalo.opacity = state.notice === 'off' ? 0 : 0.55 + 0.2 * Math.sin(now / 190);
-      noticeHalo.color.copy(noticeMaterial.emissive);
+    betHalo.opacity = state.betLit ? betLevel * 0.2 : 0;
+    oneBetMaterial.emissiveIntensity = state.lamps.betCount === 1 ? 1.5 : state.betLit ? 0.35 : 0.06;
+    leverRingMaterial.emissiveIntensity = state.leverLit ? 2.2 : 0.08;
+    coinLedMat.emissiveIntensity = state.lamps.insert && blink ? 2.6 : 0.08;
+
+    // 5 ライン有効ラインランプ
+    for (const jewel of paylineJewels) {
+      const lit = paylineLampLit(jewel.lineGroup, state.lamps.betCount);
+      jewel.material.emissiveIntensity = lit ? 2.1 : 0.04;
     }
+
+    // スモーク埋込告知窓（CHANCE!）＋動的バウンス光
     if (state.notice === 'off') {
-      noticeMaterial.emissiveIntensity = 0;
+      noticeGraphicMat.opacity = 0;
+      noticeSmoke.visible = true;
+      noticeSmokeMat.opacity = 0.94;
+      noticeHalo.opacity = 0;
+      noticeLight.intensity = 0;
     } else {
-      noticeMaterial.emissiveIntensity = 2.6 + 0.9 * Math.sin(now / 190);
-      if (state.notice === 'rainbow') noticeMaterial.emissive.setHSL((now / 1400) % 1, 1, 0.55);
-      else noticeMaterial.emissive.copy(NOTICE_ON);
+      const pulse = 0.88 + 0.12 * Math.sin(now / 170);
+      noticeGraphicMat.opacity = 1.0;
+      noticeSmoke.visible = false;
+      if (state.notice === 'rainbow') {
+        const hue = (now / 1200) % 1;
+        noticeGraphicMat.color.setHSL(hue, 0.85, 0.72);
+        noticeHalo.color.setHSL(hue, 1.0, 0.58);
+        noticeLight.color.setHSL(hue, 1.0, 0.55);
+      } else {
+        noticeGraphicMat.color.setRGB(1.18 * pulse, 1.12 * pulse, 1.02 * pulse);
+        noticeHalo.color.copy(NOTICE_ON);
+        noticeLight.color.copy(NOTICE_ON);
+      }
+      noticeHalo.opacity = 0.22 * pulse;
+      noticeLight.intensity = 1.9 * pulse;
     }
-    // 筐体の電飾: 確定フラッシュ中は白く明滅、ふだんは控えめに灯る
-    if (state.flash === null) {
-      trimMaterial.emissive.copy(TRIM_IDLE);
-      trimMaterial.emissiveIntensity = TRIM_IDLE_LEVEL;
-      crownMaterial.emissive.copy(CROWN_IDLE);
-      crownMaterial.emissiveIntensity = 0.8;
+
+    // クラウン＆サイドプリズム電飾 + バックライト下パネル消灯演出
+    if (state.flash !== null) {
+      const level = state.flash ? 3.2 : 0.04;
+      mats.prismCrown.emissive.copy(TRIM_FLASH);
+      mats.prismCrown.emissiveIntensity = level;
+      mats.prismSide.emissive.copy(TRIM_FLASH);
+      mats.prismSide.emissiveIntensity = level;
+      lowerPanelMat.emissiveIntensity = state.lowerPanelOff ? 0.05 : state.flash ? 1.35 : 0.12;
+    } else if (state.inBonus) {
+      const wave = 0.5 + 0.5 * Math.sin(now / 220);
+      mats.prismCrown.emissive.setHSL((0.02 + 0.12 * wave) % 1, 0.92, 0.5);
+      mats.prismCrown.emissiveIntensity = 1.0 + 0.75 * wave;
+      mats.prismSide.emissive.setHSL((0.58 + 0.35 * (1 - wave)) % 1, 0.92, 0.52);
+      mats.prismSide.emissiveIntensity = 1.1 + 0.7 * (1 - wave);
+      lowerPanelMat.emissiveIntensity = state.lowerPanelOff ? 0.05 : 1.02 + 0.12 * wave;
     } else {
-      const level = state.flash ? 4.5 : 0.05;
-      trimMaterial.emissive.copy(TRIM_FLASH);
-      trimMaterial.emissiveIntensity = level;
-      crownMaterial.emissive.copy(TRIM_FLASH);
-      crownMaterial.emissiveIntensity = level;
+      mats.prismCrown.emissive.copy(PRISM_CROWN_IDLE);
+      mats.prismCrown.emissiveIntensity = 0.52;
+      mats.prismSide.emissive.copy(PRISM_SIDE_IDLE);
+      mats.prismSide.emissiveIntensity = 0.72;
+      lowerPanelMat.emissiveIntensity = state.lowerPanelOff ? 0.05 : 0.9;
     }
   };
 
   const frame = (now: number) => {
     rafId = 0;
     if (disposed || width === 0 || height === 0) return;
+    let cameraMoved = false;
     for (const [id, step] of animations) {
+      if (id === 'camera') cameraMoved = true;
       if (step(now)) animations.delete(id);
+    }
+    if (cameraMode === 'inspect') {
+      controls.update();
+    } else if (cameraMoved) {
+      placeAnchors();
     }
     applyState(now);
     composer.render();
-    // 連続して動くもの（押下の動き・告知ランプ）がある間だけ回し続ける
-    if (animations.size > 0 || state.notice !== 'off') requestRender();
-    else if (state.lamps.insert || state.lamps.start || state.betLit) {
-      // 点滅だけなら、位相が変わる時刻に 1 回起こせば足りる
+
+    if (animations.size > 0 || state.notice !== 'off' || state.inBonus) {
+      requestRender();
+    } else if (state.lamps.insert || state.lamps.start || state.betLit) {
       window.clearTimeout(blinkTimer);
       blinkTimer = window.setTimeout(requestRender, BLINK_MS - (now % BLINK_MS) + 1);
     }
   };
 
   function requestRender() {
-    if (disposed || rafId !== 0) return;
+    if (disposed || !loopReady || rafId !== 0) return;
     rafId = window.requestAnimationFrame(frame);
   }
 
@@ -1468,7 +1253,7 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
     requestRender();
   });
   resizeObserver.observe(host);
-  // ブラウザの拡大縮小は要素の寸法を変えずに devicePixelRatio だけ変えることがある
+
   const onWindowResize = () => {
     if (width === 0 || height === 0) return;
     applySize();
@@ -1485,6 +1270,8 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
   canvas.addEventListener('webglcontextrestored', onContextRestored);
 
   applyLayout();
+  loopReady = true;
+  requestRender();
 
   return {
     setStrips(strips) {
@@ -1511,23 +1298,70 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
       state = next;
       requestRender();
     },
+    setCameraMode(mode) {
+      if (disposed || mode === cameraMode) return;
+      cameraMode = mode;
+      controls.enabled = mode === 'inspect';
+      if (mode === 'inspect') {
+        animations.delete('camera');
+        controls.target.set(0, VIEW_CENTER_Y, targetZ());
+        controls.update();
+        requestRender();
+        return;
+      }
+      const fromPos = camera.position.clone();
+      const fromLook = controls.target.clone();
+      const goal = cameraGoalsFor(mode);
+      const start = performance.now();
+      const duration = 360;
+      animations.set('camera', (now) => {
+        const t = Math.min(1, (now - start) / duration);
+        const ease = 1 - (1 - t) ** 3;
+        camera.position.lerpVectors(fromPos, goal.pos, ease);
+        controls.target.lerpVectors(fromLook, goal.look, ease);
+        camera.lookAt(controls.target);
+        return t >= 1;
+      });
+      requestRender();
+    },
+    setCameraPose(azimuthDeg, elevationDeg, distance, targetY = VIEW_CENTER_Y) {
+      if (disposed) return;
+      animations.delete('camera');
+      const tz = targetZ();
+      const az = (azimuthDeg * Math.PI) / 180;
+      const el = (elevationDeg * Math.PI) / 180;
+      const horiz = distance * Math.cos(el);
+      const y = targetY + distance * Math.sin(el);
+      const x = horiz * Math.sin(az);
+      const z = tz + horiz * Math.cos(az);
+      camera.position.set(x, y, z);
+      controls.target.set(0, targetY, tz);
+      camera.lookAt(controls.target);
+      if (cameraMode !== 'inspect') placeAnchors();
+      requestRender();
+    },
+    isReady() {
+      return cadLoaded;
+    },
     press(control) {
       if (disposed) return;
       const start = performance.now();
       if (control === 'lever') {
-        const duration = 420;
+        const duration = 400;
         animations.set(control, (now) => {
           const t = Math.min(1, (now - start) / duration);
-          // 叩き下ろして（速い）、ばねで戻る（少し行き過ぎて止まる）
-          const down = t < 0.22 ? Math.sin((t / 0.22) * (Math.PI / 2)) : Math.exp(-(t - 0.22) * 7) * Math.cos((t - 0.22) * 11);
-          leverPivot.rotation.x = LEVER_REST + 0.85 * down * (t < 1 ? 1 : 0);
+          const down =
+            t < 0.22
+              ? Math.sin((t / 0.22) * (Math.PI / 2))
+              : Math.exp(-(t - 0.22) * 7.5) * Math.cos((t - 0.22) * 11.5);
+          leverPivot.rotation.x = LEVER_REST + 0.32 * down * (t < 1 ? 1 : 0);
           renderer.shadowMap.needsUpdate = true;
           return t >= 1;
         });
       } else {
         const target = pressables[control];
         if (!target) return;
-        const duration = 150;
+        const duration = 145;
         animations.set(control, (now) => {
           const t = Math.min(1, (now - start) / duration);
           target.cap.position.y = target.restY - target.travel * Math.sin(Math.PI * t);
@@ -1545,14 +1379,15 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
       window.removeEventListener('resize', onWindowResize);
       canvas.removeEventListener('webglcontextlost', onContextLost);
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
+      controls.removeEventListener('change', onControlsChange);
+      controls.dispose();
       for (const drum of drums) drum.dispose();
+      for (const g of cadGeometries) g.dispose();
       for (const item of disposables) item.dispose();
-      roomEnvironment.dispose();
       bloom.dispose();
       ceiling.dispose();
       composer.dispose();
       composerTarget.dispose();
-      // StrictMode の二重マウントや機種切替で context を使い切らないよう明示的に手放す
       renderer.forceContextLoss();
       renderer.dispose();
       canvas.remove();

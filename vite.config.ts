@@ -12,6 +12,7 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig(({ mode }) => ({
   plugins: [react()],
   base: '/daredemo-slot/',
+  assetsInclude: ['**/*.glb'],
   build: {
     rollupOptions: {
       // 2エントリ構成: スロット本体と作曲スタジオ。作曲専用の重い機能

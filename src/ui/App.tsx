@@ -28,7 +28,7 @@ import { PANEL_IMAGE, SYMBOL_IMAGES } from './symbol-assets.js';
 import { LAMPS_ALL_ON } from './reel-gl.js';
 import type { LampLevels, SymbolLook } from './reel-gl.js';
 import { createCabinetView, PLAY_H, VIEW_H, VIEW_W } from './cabinet-gl.js';
-import type { CabinetView, ControlId } from './cabinet-gl.js';
+import type { CabinetCameraMode, CabinetView, ControlId } from './cabinet-gl.js';
 import {
   FLASH_CYCLES,
   FLASH_PERIOD_MS,
@@ -413,6 +413,7 @@ export function App() {
   const [cabinetView, setCabinetView] = useState<CabinetView | null>(null);
   const cabinetViewRef = useRef<CabinetView | null>(null);
   cabinetViewRef.current = cabinetView;
+  const [cameraMode, setCameraMode] = useState<CabinetCameraMode>('full');
   const [glUnavailable, setGlUnavailable] = useState(false);
   const anchorRef = useCallback(
     (id: ControlId) => (element: HTMLElement | null) => {
@@ -434,11 +435,17 @@ export function App() {
       return;
     }
     setCabinetView(view);
+    (window as unknown as { __daredemoCabinet?: CabinetView }).__daredemoCabinet = view;
     return () => {
+      delete (window as unknown as { __daredemoCabinet?: CabinetView }).__daredemoCabinet;
       view.dispose();
       setCabinetView(null);
     };
   }, []);
+
+  useEffect(() => {
+    cabinetView?.setCameraMode(cameraMode);
+  }, [cabinetView, cameraMode]);
 
   useEffect(() => {
     cabinetView?.setStrips(machine.strips);
@@ -1090,6 +1097,8 @@ export function App() {
       leverLit: cabinetLamps.start,
       stopLit: reels.map((reel) => phase === 'spinning' && armed && !reel.stopped),
       flash: flashOn,
+      inBonus: engine.base.type === 'bonus',
+      lowerPanelOff: flashOn === false,
     });
   });
 
@@ -1332,6 +1341,36 @@ export function App() {
               )}
             </div>
 
+            {!glUnavailable && (
+              <div className="stage-camera-bar" role="group" aria-label="カメラ視点切替">
+                {(
+                  [
+                    ['full', '全体'],
+                    ['play', 'ズーム'],
+                    ['inspect', '3D鑑賞'],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`stage-camera-btn ${cameraMode === id ? 'is-active' : ''}`}
+                    aria-pressed={cameraMode === id}
+                    data-testid={`camera-mode-${id}`}
+                    onClick={() => setCameraMode(id)}
+                    title={
+                      id === 'inspect'
+                        ? 'ドラッグで回転・ホイールで拡大して3D筐体を鑑賞'
+                        : id === 'play'
+                          ? 'リール窓と操作部を拡大して目押ししやすく表示'
+                          : '実機475×810mmの全貌を表示'
+                    }
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+
             {/* 筐体。WebGL が使えるときは立体で描き、下の DOM（ランプ・ボタン・カウンター）は
                 操作の受け口と読み上げ用に透明のまま重ねる。使えないときは DOM をそのまま見せる */}
             <div
@@ -1339,7 +1378,7 @@ export function App() {
               style={{ '--cab-view-w': VIEW_W, '--cab-view-h': VIEW_H, '--cab-play-h': PLAY_H } as CSSProperties}
             >
               <div
-                className={`cabinet-stage ${glUnavailable ? 'cabinet-stage-flat' : 'cabinet-stage-gl'}`}
+                className={`cabinet-stage ${glUnavailable ? 'cabinet-stage-flat' : `cabinet-stage-gl${cameraMode === 'inspect' ? ' cabinet-inspecting' : ''}`}`}
                 ref={stageRef}
               >
                 {PANEL_IMAGE && glUnavailable && <img className="panel-art" src={PANEL_IMAGE} alt="" />}

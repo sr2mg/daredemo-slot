@@ -486,14 +486,11 @@ body:has(.slot-app) {
 }
 
 .slot-app .cabinet-stage-gl {
-  --cab-koma: min(
-    calc((100cqw - 24px) / var(--cab-view-w)),
-    calc((100cqh - 12px) / var(--cab-view-h))
-  );
   position: relative;
-  flex: none;
-  width: calc(var(--cab-koma) * var(--cab-view-w));
-  aspect-ratio: var(--cab-view-w) / var(--cab-view-h);
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
 }
 
 /* 3D 透明アンカーボタン保護（絶対に位置・サイズ・透明性を壊さない） */
@@ -533,6 +530,61 @@ body:has(.slot-app) {
 .slot-app .cabinet-stage-gl .controls button:focus-visible {
   outline: 2px solid rgba(255, 255, 255, 0.85);
   outline-offset: 2px;
+}
+
+/* 3D 鑑賞モード中はドラッグ・ホイールを OrbitControls へ通す */
+.slot-app .cabinet-stage-gl.cabinet-inspecting .controls {
+  pointer-events: none;
+}
+
+.slot-app .cabinet-stage-gl.cabinet-inspecting .cabinet-canvas {
+  cursor: grab;
+}
+
+.slot-app .cabinet-stage-gl.cabinet-inspecting .cabinet-canvas:active {
+  cursor: grabbing;
+}
+
+/* ステージ右上カメラ切替ピル（Layout Shift ゼロ） */
+.stage-camera-bar {
+  position: absolute;
+  top: 12px;
+  right: 14px;
+  z-index: 9;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(11, 13, 20, 0.78);
+  border: 1px solid var(--sp-border-strong);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+}
+
+.slot-app .stage-camera-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--sp-text-sub);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.slot-app .stage-camera-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: transparent;
+  color: var(--sp-text);
+}
+
+.slot-app .stage-camera-btn.is-active {
+  background: rgba(245, 196, 81, 0.18);
+  border-color: rgba(245, 196, 81, 0.55);
+  color: var(--sp-gold);
 }
 
 /* 演出オーバーレイ（Layout Shift ゼロ） */

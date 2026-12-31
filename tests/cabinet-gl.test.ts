@@ -1,21 +1,26 @@
-// 筐体の立体表示（cabinet-gl.ts）の純関数部分: 寸法の関係と 7 セグ表示。
-// WebGL 本体はブラウザスモークで見るので、ここでは「リールが窓に収まるか」
-// 「ボタンが面の外向きに生えるか」「数字がどのセグメントで出るか」だけを固定する。
+// 筐体の立体表示（cabinet-gl.ts / cabinet-spec.ts）の純関数部分: 寸法の関係・ミリ規格整合性・7 セグ表示。
+// WebGL 本体は Headless Chrome 多視点レンダリングで見るので、ここでは数値契約を固定する。
 import { describe, expect, it } from 'vitest';
 import {
   cabinetFovDeg,
   counterText,
   deckSurface,
+  mm,
+  paylineLampLit,
   reelSightDrop,
   reelX,
+  validateCabinetZones,
+  CABINET_SPEC,
   CAMERA_DISTANCE,
+  CAMERA_MODES,
   CAMERA_RISE,
-  sevenSegmentMask,
+  MM_PER_KOMA,
   REEL_COUNT,
   REEL_GAP,
   REEL_WIDTH,
   VIEW_H,
   VIEW_W,
+  sevenSegmentMask,
 } from '../src/ui/cabinet-gl.js';
 
 describe('筐体の寸法', () => {
@@ -48,6 +53,43 @@ describe('筐体の寸法', () => {
     expect(Math.hypot(ny, nz)).toBeCloseTo(1, 12);
     // 法線は辺と直交する
     expect(ny * (-3.95 + 3.2) + nz * (1.9 - 0.5)).toBeCloseTo(0, 12);
+  });
+});
+
+describe('実機 A タイプ ミリ規格（475 × 810 mm）', () => {
+  it('外形幅 475 mm = 10 コマ、全高 810 mm、垂直 7 ゾーン＋上下枠が隙間・重複なく 810 mm に一致', () => {
+    expect(CABINET_SPEC.outer.width).toBe(475);
+    expect(CABINET_SPEC.outer.height).toBe(810);
+    expect(mm(475)).toBeCloseTo(10, 12);
+    expect(mm(MM_PER_KOMA)).toBeCloseTo(1, 12);
+    const check = validateCabinetZones(CABINET_SPEC);
+    expect(check.errors).toEqual([]);
+    expect(check.ok).toBe(true);
+    expect(check.totalHeightMm).toBeCloseTo(810, 9);
+  });
+
+  it('上部パネルは元絵 560×266 のアスペクト比を歪みゼロで保つ', () => {
+    const { artWidth, artHeight } = CABINET_SPEC.upperPanel;
+    expect(artWidth / artHeight).toBeCloseTo(560 / 266, 6);
+  });
+
+  it('リール窓内側開口は 3 リール合計幅を左右余裕をもって収める', () => {
+    const spanMm = (REEL_WIDTH * REEL_COUNT + REEL_GAP * (REEL_COUNT - 1)) * MM_PER_KOMA;
+    expect(CABINET_SPEC.reels.windowInnerHW * 2).toBeGreaterThan(spanMm);
+    expect(CABINET_SPEC.reels.windowInnerHH * 2).toBeCloseTo(3 * MM_PER_KOMA, 9);
+  });
+
+  it('有効ラインランプは 1枚=中段、2枚=中段+上下段、3枚=全5ライン', () => {
+    expect(paylineLampLit(1, 0)).toBe(false);
+    expect(paylineLampLit(1, 1)).toBe(true);
+    expect(paylineLampLit(2, 1)).toBe(false);
+    expect(paylineLampLit(2, 2)).toBe(true);
+    expect(paylineLampLit(3, 2)).toBe(false);
+    expect(paylineLampLit(3, 3)).toBe(true);
+  });
+
+  it('カメラモードは full / play / inspect の 3 種を定義する', () => {
+    expect(CAMERA_MODES).toEqual(['full', 'play', 'inspect']);
   });
 });
 
