@@ -6,12 +6,10 @@
  * 仮説の検証履歴)と理論の解説は、曲を作る動線から外して別タブへ分ける。
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { FormSectionTable } from '../form-section-table.js';
 import type { SfxPlayer } from '../sfx-player.js';
-import { HelpPanel } from './help.js';
 import { Inspector } from './inspector.js';
-import { LabPanel } from './lab.js';
 import { LibraryPanel } from './library.js';
 import { Timeline } from './timeline.js';
 import type { TimelineView } from './timeline.js';
@@ -19,6 +17,9 @@ import { Transport } from './transport.js';
 import { useComposer } from './use-composer.js';
 import type { SoundFontControls } from './use-soundfont.js';
 import './workspace.css';
+
+const LazyLabPanel = lazy(() => import('./lab.js').then((m) => ({ default: m.LabPanel })));
+const LazyHelpPanel = lazy(() => import('./help.js').then((m) => ({ default: m.HelpPanel })));
 
 type Tab = 'compose' | 'lab' | 'help';
 
@@ -158,10 +159,16 @@ export function ComposerWorkspace({ player, soundfont, soundOn, onSoundChange }:
             {composer.progress !== null && <span>🎛 演奏を仕込み中… {Math.round(composer.progress * 100)}%</span>}
             {composer.error && <span className="badge-ng">{composer.error}</span>}
           </div>
-          <LabPanel composer={composer} />
+          <Suspense fallback={<p className="panel-note">読み込み中…</p>}>
+            <LazyLabPanel composer={composer} />
+          </Suspense>
         </>
       )}
-      {tab === 'help' && <HelpPanel />}
+      {tab === 'help' && (
+        <Suspense fallback={<p className="panel-note">読み込み中…</p>}>
+          <LazyHelpPanel />
+        </Suspense>
+      )}
 
       <p className="panel-note credit-note ws-credit">
         音源コア:{' '}

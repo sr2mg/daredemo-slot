@@ -32,7 +32,7 @@ import {
   SRGBColorSpace,
   Vector3,
 } from 'three';
-import { SYMBOL_IMAGES } from './symbol-assets.js';
+import { loadSymbolImage, SYMBOL_IMAGES } from './symbol-assets.js';
 
 /** 画面に見える段数（上・中・下） */
 export const VISIBLE_ROWS = 3;
@@ -264,17 +264,52 @@ export function fitSymbolRect(source: PixelRect, cellW = ATLAS_CELL_W, cellH = A
   return { x: (cellW - w) / 2, y: (cellH - h) / 2, w, h };
 }
 
-/** 画像の不透明範囲。読めない環境（2D キャンバスが無いなど）では画像全体 */
+/** 画像の不透明範囲。4辺から内向きにスキャンして余白を高速検出する */
 function imageOpaqueBounds(img: HTMLImageElement): PixelRect {
-  const whole = { x: 0, y: 0, w: img.width, h: img.height };
+  const width = img.width;
+  const height = img.height;
+  const whole = { x: 0, y: 0, w: width, h: height };
   const probe = document.createElement('canvas');
-  probe.width = img.width;
-  probe.height = img.height;
+  probe.width = width;
+  probe.height = height;
   const ctx = probe.getContext('2d', { willReadFrequently: true });
   if (!ctx) return whole;
   ctx.drawImage(img, 0, 0);
-  const data = ctx.getImageData(0, 0, img.width, img.height).data;
-  return opaqueBounds((x, y) => data[(y * img.width + x) * 4 + 3]!, img.width, img.height) ?? whole;
+  const data = ctx.getImageData(0, 0, width, height).data;
+  const threshold = 8;
+
+  let y0 = 0;
+  topLoop: for (; y0 < height; y0++) {
+    const row = y0 * width * 4;
+    for (let x = 0; x < width; x++) {
+      if (data[row + x * 4 + 3]! > threshold) break topLoop;
+    }
+  }
+  if (y0 >= height) return whole;
+
+  let y1 = height - 1;
+  botLoop: for (; y1 > y0; y1--) {
+    const row = y1 * width * 4;
+    for (let x = 0; x < width; x++) {
+      if (data[row + x * 4 + 3]! > threshold) break botLoop;
+    }
+  }
+
+  let x0 = 0;
+  leftLoop: for (; x0 < width; x0++) {
+    for (let y = y0; y <= y1; y++) {
+      if (data[(y * width + x0) * 4 + 3]! > threshold) break leftLoop;
+    }
+  }
+
+  let x1 = width - 1;
+  rightLoop: for (; x1 > x0; x1--) {
+    for (let y = y0; y <= y1; y++) {
+      if (data[(y * width + x1) * 4 + 3]! > threshold) break rightLoop;
+    }
+  }
+
+  return { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
 }
 
 interface SymbolAtlas {
@@ -325,6 +360,16 @@ function getSymbolAtlas(symbols: readonly string[], lookOf: (symbol: string) => 
   texture.anisotropy = 4;
   const atlas: SymbolAtlas = { texture, layout, cellIndex: new Map(), listeners: new Set() };
 
+  let flushRaf = 0;
+  const scheduleFlush = () => {
+    if (flushRaf !== 0) return;
+    flushRaf = requestAnimationFrame(() => {
+      flushRaf = 0;
+      texture.needsUpdate = true;
+      atlas.listeners.forEach((fn) => fn());
+    });
+  };
+
   unique.forEach((symbol, index) => {
     atlas.cellIndex.set(symbol, index);
     const col = index % layout.cols;
@@ -336,23 +381,18 @@ function getSymbolAtlas(symbols: readonly string[], lookOf: (symbol: string) => 
       drawFallback(ctx, x, y, lookOf(symbol));
       return;
     }
-    const img = new Image();
-    img.decoding = 'async';
-    img.onload = () => {
-      // 素材は 640x400 の透明キャンバスの中央に小さく置かれている。余白を除いた絵をコマいっぱいへ収める
-      const source = imageOpaqueBounds(img);
-      const target = fitSymbolRect(source);
-      ctx.clearRect(x, y, ATLAS_CELL_W, ATLAS_CELL_H);
-      ctx.drawImage(img, source.x, source.y, source.w, source.h, x + target.x, y + target.y, target.w, target.h);
-      texture.needsUpdate = true;
-      atlas.listeners.forEach((fn) => fn());
-    };
-    img.onerror = () => {
-      drawFallback(ctx, x, y, lookOf(symbol));
-      texture.needsUpdate = true;
-      atlas.listeners.forEach((fn) => fn());
-    };
-    img.src = url;
+    void loadSymbolImage(symbol).then((img) => {
+      if (!img) {
+        drawFallback(ctx, x, y, lookOf(symbol));
+      } else {
+        // 素材は 640x400 の透明キャンバスの中央に小さく置かれている。余白を除いた絵をコマいっぱいへ収める
+        const source = imageOpaqueBounds(img);
+        const target = fitSymbolRect(source);
+        ctx.clearRect(x, y, ATLAS_CELL_W, ATLAS_CELL_H);
+        ctx.drawImage(img, source.x, source.y, source.w, source.h, x + target.x, y + target.y, target.w, target.h);
+      }
+      scheduleFlush();
+    });
   });
   texture.needsUpdate = true;
   atlasCache.set(key, atlas);

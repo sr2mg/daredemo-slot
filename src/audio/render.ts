@@ -1,22 +1,16 @@
 import type { ComposeOptions, Piece } from '../core/music/types.js';
 import { beatToSeconds, tempoMapOf } from '../core/music/tempo.js';
 import { renderNesPiece, renderNesPieceAsync, NES_SAMPLE_RATE } from './nes-apu.js';
-import type { PcmBgmDef } from './pcm-types.js';
+import type { ComposedBgmDef } from './pcm-types.js';
 import { arrangePiece } from './opll-arrange.js';
-import type { SfxDef } from './opll-core.js';
 import { mixCacheSuffix } from './stage.js';
 import type { BgmMix } from './stage.js';
 import { renderSynthBgm, renderSynthBgmSync } from './synth-arrange.js';
 import type { SynthDrumProvider } from './synth-drums.js';
 
 export type { BgmMix } from './stage.js';
-
-export type { PcmBgmDef } from './pcm-types.js';
-
-export type ComposedBgmDef = (SfxDef & { loopStart: number; loopEnd: number }) | PcmBgmDef;
-
-export const isPcmBgm = (def: ComposedBgmDef): def is PcmBgmDef =>
-  'kind' in def && def.kind === 'pcm';
+export { isPcmBgm } from './pcm-types.js';
+export type { ComposedBgmDef, PcmBgmDef } from './pcm-types.js';
 
 /**
  * チップ音源の代わりに使う外部レンダラ(作曲スタジオのPCM/SoundFont等)。

@@ -5,15 +5,45 @@
  * タンジェント空間法線マップは高さ場から中央差分で起こし、
  * ヘアライン・シボ樹脂・木目・パンチングメタル・ダイヤカットレンズに本物の陰影を与える。
  */
-import { CanvasTexture, RepeatWrapping, SRGBColorSpace } from 'three';
+import {
+  CanvasTexture,
+  DataTexture,
+  LinearFilter,
+  LinearMipmapLinearFilter,
+  RepeatWrapping,
+  RGBAFormat,
+  SRGBColorSpace,
+} from 'three';
+import type { Texture } from 'three';
 import { CABINET_SPEC } from './cabinet-spec.js';
-import { SYMBOL_IMAGES } from './symbol-assets.js';
+import { loadSymbolImage, SYMBOL_IMAGES } from './symbol-assets.js';
 import type { StatusLamps } from './cabinet-fx.js';
 
 export interface PbrMapPair {
-  roughnessMap: CanvasTexture;
-  normalMap: CanvasTexture;
-  map?: CanvasTexture;
+  roughnessMap: Texture;
+  normalMap: Texture;
+  map?: Texture;
+}
+
+function makeDataTexture(
+  data: Uint8Array,
+  size: number,
+  repeatX: number,
+  repeatY: number,
+  isColor: boolean,
+): DataTexture {
+  const tex = new DataTexture(data, size, size, RGBAFormat);
+  if (isColor) tex.colorSpace = SRGBColorSpace;
+  tex.flipY = true;
+  tex.generateMipmaps = true;
+  tex.minFilter = LinearMipmapLinearFilter;
+  tex.magFilter = LinearFilter;
+  tex.wrapS = RepeatWrapping;
+  tex.wrapT = RepeatWrapping;
+  tex.repeat.set(repeatX, repeatY);
+  tex.anisotropy = 8;
+  tex.needsUpdate = true;
+  return tex;
 }
 
 function makeRng(seedInit: number): () => number {
@@ -24,46 +54,37 @@ function makeRng(seedInit: number): () => number {
   };
 }
 
-/** 周期的（トーラス境界）高さ場からタンジェント空間法線マップを生成 */
+/** 周期的（トーラス境界）高さ場からタンジェント空間法線マップを生成（2D Canvas を介さない DataTexture） */
 function heightToNormalTexture(
   heights: Float32Array,
   size: number,
   strength: number,
   repeatX = 1,
   repeatY = 1,
-): CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const img = ctx.createImageData(size, size);
-  const at = (x: number, y: number): number => {
-    const wx = ((x % size) + size) % size;
-    const wy = ((y % size) + size) % size;
-    return heights[wy * size + wx]!;
-  };
+): DataTexture {
+  const data = new Uint8Array(size * size * 4);
+  const mask = size - 1;
+  const isPow2 = (size & mask) === 0;
   for (let y = 0; y < size; y++) {
+    const rowOff = y * size;
+    const upOff = (isPow2 ? (y - 1) & mask : (y - 1 + size) % size) * size;
+    const dnOff = (isPow2 ? (y + 1) & mask : (y + 1) % size) * size;
     for (let x = 0; x < size; x++) {
-      const dx = (at(x + 1, y) - at(x - 1, y)) * strength;
-      const dy = (at(x, y + 1) - at(x, y - 1)) * strength;
+      const lx = isPow2 ? (x - 1) & mask : (x - 1 + size) % size;
+      const rx = isPow2 ? (x + 1) & mask : (x + 1) % size;
+      const dx = (heights[rowOff + rx]! - heights[rowOff + lx]!) * strength;
+      const dy = (heights[dnOff + x]! - heights[upOff + x]!) * strength;
       const nx = -dx;
       const ny = dy;
-      const nz = 1.0;
-      const inv = 1 / Math.hypot(nx, ny, nz);
-      const i = (y * size + x) * 4;
-      img.data[i] = Math.round((nx * inv * 0.5 + 0.5) * 255);
-      img.data[i + 1] = Math.round((ny * inv * 0.5 + 0.5) * 255);
-      img.data[i + 2] = Math.round((nz * inv * 0.5 + 0.5) * 255);
-      img.data[i + 3] = 255;
+      const inv = 1 / Math.sqrt(nx * nx + ny * ny + 1.0);
+      const i = (rowOff + x) * 4;
+      data[i] = Math.round((nx * inv * 0.5 + 0.5) * 255);
+      data[i + 1] = Math.round((ny * inv * 0.5 + 0.5) * 255);
+      data[i + 2] = Math.round((inv * 0.5 + 0.5) * 255);
+      data[i + 3] = 255;
     }
   }
-  ctx.putImageData(img, 0, 0);
-  const tex = new CanvasTexture(canvas);
-  tex.wrapS = RepeatWrapping;
-  tex.wrapT = RepeatWrapping;
-  tex.repeat.set(repeatX, repeatY);
-  tex.anisotropy = 8;
-  return tex;
+  return makeDataTexture(data, size, repeatX, repeatY, false);
 }
 
 function scalarToGrayTexture(
@@ -73,26 +94,19 @@ function scalarToGrayTexture(
   maxVal: number,
   repeatX = 1,
   repeatY = 1,
-): CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const img = ctx.createImageData(size, size);
+): DataTexture {
+  const data = new Uint8Array(size * size * 4);
+  const span = maxVal - minVal;
   for (let i = 0; i < size * size; i++) {
-    const v = Math.max(0, Math.min(255, Math.round((minVal + values[i]! * (maxVal - minVal)) * 255)));
-    img.data[i * 4] = v;
-    img.data[i * 4 + 1] = v;
-    img.data[i * 4 + 2] = v;
-    img.data[i * 4 + 3] = 255;
+    const raw = Math.round((minVal + values[i]! * span) * 255);
+    const v = raw < 0 ? 0 : raw > 255 ? 255 : raw;
+    const o = i * 4;
+    data[o] = v;
+    data[o + 1] = v;
+    data[o + 2] = v;
+    data[o + 3] = 255;
   }
-  ctx.putImageData(img, 0, 0);
-  const tex = new CanvasTexture(canvas);
-  tex.wrapS = RepeatWrapping;
-  tex.wrapT = RepeatWrapping;
-  tex.repeat.set(repeatX, repeatY);
-  tex.anisotropy = 8;
-  return tex;
+  return makeDataTexture(data, size, repeatX, repeatY, false);
 }
 
 /** ヘアライン仕上げステンレス（横方向ストリーク） */
@@ -143,35 +157,24 @@ export function createDarkWoodMaps(repeatX = 1.5, repeatY = 1.5): PbrMapPair {
   const size = 256;
   const rand = makeRng(303);
   const h = new Float32Array(size * size);
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const img = ctx.createImageData(size, size);
+  const data = new Uint8Array(size * size * 4);
   for (let y = 0; y < size; y++) {
+    const warp = Math.sin((y / size) * Math.PI * 2 * 3) * 0.08 + Math.sin((y / size) * Math.PI * 2 * 7) * 0.025;
     for (let x = 0; x < size; x++) {
-      const warp = Math.sin((y / size) * Math.PI * 2 * 3) * 0.08 + Math.sin((y / size) * Math.PI * 2 * 7) * 0.025;
       const ring = Math.sin(((x / size) + warp) * Math.PI * 2 * 11) * 0.5 + 0.5;
       const fine = Math.sin((x / size) * Math.PI * 2 * 48 + warp * 12) * 0.5 + 0.5;
       const v = ring * 0.62 + fine * 0.24 + rand() * 0.14;
       h[y * size + x] = v;
       const i = (y * size + x) * 4;
       // 暗色ウォールナット（sRGB で黒すぎず木目が視認できる輝度）
-      img.data[i] = Math.round(28 + v * 28);
-      img.data[i + 1] = Math.round(22 + v * 20);
-      img.data[i + 2] = Math.round(18 + v * 15);
-      img.data[i + 3] = 255;
+      data[i] = Math.round(28 + v * 28);
+      data[i + 1] = Math.round(22 + v * 20);
+      data[i + 2] = Math.round(18 + v * 15);
+      data[i + 3] = 255;
     }
   }
-  ctx.putImageData(img, 0, 0);
-  const map = new CanvasTexture(canvas);
-  map.colorSpace = SRGBColorSpace;
-  map.wrapS = RepeatWrapping;
-  map.wrapT = RepeatWrapping;
-  map.repeat.set(repeatX, repeatY);
-  map.anisotropy = 8;
   return {
-    map,
+    map: makeDataTexture(data, size, repeatX, repeatY, true),
     roughnessMap: scalarToGrayTexture(h, size, 0.52, 0.78, repeatX, repeatY),
     normalMap: heightToNormalTexture(h, size, 1.15, repeatX, repeatY),
   };
@@ -182,51 +185,40 @@ export function createSpeakerMeshMaps(repeatX = 4, repeatY = 3): PbrMapPair {
   const size = 256;
   const cells = 12;
   const h = new Float32Array(size * size);
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const img = ctx.createImageData(size, size);
+  const data = new Uint8Array(size * size * 4);
   const cellPx = size / cells;
   const holeR = cellPx * 0.34;
   for (let y = 0; y < size; y++) {
+    const row = Math.floor(y / cellPx);
+    const offsetX = row % 2 === 1 ? cellPx * 0.5 : 0;
+    const cy = (row + 0.5) * cellPx;
+    const dy = y - cy;
     for (let x = 0; x < size; x++) {
-      const row = Math.floor(y / cellPx);
-      const offsetX = row % 2 === 1 ? cellPx * 0.5 : 0;
       const cx = (Math.floor((x + offsetX) / cellPx) + 0.5) * cellPx - offsetX;
-      const cy = (row + 0.5) * cellPx;
       let dx = x - cx;
       if (dx > size * 0.5) dx -= size;
       if (dx < -size * 0.5) dx += size;
-      const dy = y - cy;
       const dist = Math.hypot(dx, dy);
       const edge = (dist - holeR) / (cellPx * 0.08);
       const solid = Math.max(0, Math.min(1, edge * 0.5 + 0.5));
       h[y * size + x] = solid;
       const i = (y * size + x) * 4;
       const c = Math.round(10 + solid * 64);
-      img.data[i] = c;
-      img.data[i + 1] = c + Math.round(solid * 4);
-      img.data[i + 2] = c + Math.round(solid * 8);
-      img.data[i + 3] = 255;
+      data[i] = c;
+      data[i + 1] = c + Math.round(solid * 4);
+      data[i + 2] = c + Math.round(solid * 8);
+      data[i + 3] = 255;
     }
   }
-  ctx.putImageData(img, 0, 0);
-  const map = new CanvasTexture(canvas);
-  map.colorSpace = SRGBColorSpace;
-  map.wrapS = RepeatWrapping;
-  map.wrapT = RepeatWrapping;
-  map.repeat.set(repeatX, repeatY);
-  map.anisotropy = 8;
   return {
-    map,
+    map: makeDataTexture(data, size, repeatX, repeatY, true),
     roughnessMap: scalarToGrayTexture(h, size, 0.36, 0.92, repeatX, repeatY),
     normalMap: heightToNormalTexture(h, size, 5.2, repeatX, repeatY),
   };
 }
 
 /** ダイヤカット・プリズムレンズ法線（内部LED光を細かくきらめかせるピラミッド配列） */
-export function createPrismFacetNormalMap(repeatX = 5, repeatY = 2): CanvasTexture {
+export function createPrismFacetNormalMap(repeatX = 5, repeatY = 2): Texture {
   const size = 256;
   const cells = 8;
   const h = new Float32Array(size * size);
@@ -244,7 +236,7 @@ export function createPrismFacetNormalMap(repeatX = 5, repeatY = 2): CanvasTextu
 
 /** 光沢面の微細な拭きむら */
 export function createSmudgeTexture(): CanvasTexture {
-  const size = 256;
+  const size = 128;
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
@@ -255,14 +247,17 @@ export function createSmudgeTexture(): CanvasTexture {
   for (let i = 0; i < 42; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    const r = 18 + rand() * 68;
+    const r = 9 + rand() * 34;
     const light = rand() < 0.5;
     for (const [ox, oy] of [[0, 0], [size, 0], [-size, 0], [0, size], [0, -size]] as const) {
-      const g = ctx.createRadialGradient(x + ox, y + oy, 0, x + ox, y + oy, r);
+      const cx = x + ox;
+      const cy = y + oy;
+      if (cx + r < 0 || cx - r > size || cy + r < 0 || cy - r > size) continue;
+      const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
       g.addColorStop(0, light ? 'rgba(255,255,255,0.14)' : 'rgba(0,0,0,0.14)');
       g.addColorStop(1, 'rgba(128,128,128,0)');
       ctx.fillStyle = g;
-      ctx.fillRect(0, 0, size, size);
+      ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
     }
   }
   const tex = new CanvasTexture(canvas);
@@ -340,16 +335,12 @@ export function createStopCoreEmissiveMap(): CanvasTexture {
 export function createMedalMaps(): PbrMapPair {
   const size = 256;
   const h = new Float32Array(size * size);
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const img = ctx.createImageData(size, size);
+  const data = new Uint8Array(size * size * 4);
   const half = size / 2;
   for (let y = 0; y < size; y++) {
+    const dy = (y - half) / half;
     for (let x = 0; x < size; x++) {
       const dx = (x - half) / half;
-      const dy = (y - half) / half;
       const r = Math.hypot(dx, dy);
       const a = Math.atan2(dy, dx);
       let height = 0.45;
@@ -363,18 +354,14 @@ export function createMedalMaps(): PbrMapPair {
       h[y * size + x] = Math.max(0, Math.min(1, height));
       const base = Math.round(176 + height * 70);
       const i = (y * size + x) * 4;
-      img.data[i] = base;
-      img.data[i + 1] = Math.min(255, base + 2);
-      img.data[i + 2] = Math.min(255, base + 8);
-      img.data[i + 3] = 255;
+      data[i] = base;
+      data[i + 1] = Math.min(255, base + 2);
+      data[i + 2] = Math.min(255, base + 8);
+      data[i + 3] = 255;
     }
   }
-  ctx.putImageData(img, 0, 0);
-  const map = new CanvasTexture(canvas);
-  map.colorSpace = SRGBColorSpace;
-  map.anisotropy = 8;
   return {
-    map,
+    map: makeDataTexture(data, size, 1, 1, true),
     roughnessMap: scalarToGrayTexture(h, size, 0.16, 0.44, 1, 1),
     normalMap: heightToNormalTexture(h, size, 2.8, 1, 1),
   };
@@ -495,10 +482,19 @@ export function createReelFaceplateTexture(): CanvasTexture {
   ctx.fillStyle = base;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-  // 横ヘアライン
-  for (let y = 0; y < canvas.height; y += 2) {
-    ctx.fillStyle = y % 4 === 0 ? 'rgba(255,255,255,0.035)' : 'rgba(0,0,0,0.06)';
-    ctx.fillRect(0, y, canvas.width, 1);
+  // 横ヘアライン（1×4 パターン 1 発塗りで 400 回超の fillRect を回避）
+  const hlTile = document.createElement('canvas');
+  hlTile.width = 1;
+  hlTile.height = 4;
+  const hlCtx = hlTile.getContext('2d')!;
+  hlCtx.fillStyle = 'rgba(255,255,255,0.035)';
+  hlCtx.fillRect(0, 0, 1, 1);
+  hlCtx.fillStyle = 'rgba(0,0,0,0.06)';
+  hlCtx.fillRect(0, 2, 1, 1);
+  const hlPattern = ctx.createPattern(hlTile, 'repeat');
+  if (hlPattern) {
+    ctx.fillStyle = hlPattern;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
   }
   // 窓の左右にさりげない斜めアールデコ線
   ctx.strokeStyle = 'rgba(218, 178, 86, 0.14)';
@@ -942,53 +938,63 @@ export function createLowerPanelTexture(onUpdate: () => void): CanvasTexture {
   tex.colorSpace = SRGBColorSpace;
   tex.anisotropy = 8;
 
-  const loadedImages = new Map<string, HTMLImageElement>();
+  const stripY = 248;
+  const stripH = 140;
+  const gold = ctx.createLinearGradient(0, 0, 0, h);
+  gold.addColorStop(0, '#ffe8a3');
+  gold.addColorStop(0.48, '#c48d2a');
+  gold.addColorStop(1, '#f4ca62');
 
-  const redraw = () => {
+  // 静的ベース（背景・花火・枠・中央ロゴ・型式印字）を初回 1 回だけ描く
+  const baseCanvas = document.createElement('canvas');
+  baseCanvas.width = w;
+  baseCanvas.height = h;
+  const bctx = baseCanvas.getContext('2d')!;
+  {
     // 1. 深紺→濃紅グラデーション夜空ベース
-    const bg = ctx.createLinearGradient(0, 0, 0, h);
+    const bg = bctx.createLinearGradient(0, 0, 0, h);
     bg.addColorStop(0, '#09102e');
     bg.addColorStop(0.55, '#121540');
     bg.addColorStop(1, '#2a0b1e');
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, w, h);
+    bctx.fillStyle = bg;
+    bctx.fillRect(0, 0, w, h);
 
     // 放射集中線（控えめ）
-    ctx.save();
-    ctx.translate(w / 2, h * 0.48);
+    bctx.save();
+    bctx.translate(w / 2, h * 0.48);
     for (let i = 0; i < 36; i++) {
       const a = (i / 36) * Math.PI * 2;
-      ctx.fillStyle = i % 2 === 0 ? 'rgba(255, 195, 70, 0.055)' : 'rgba(90, 140, 255, 0.03)';
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.arc(0, 0, 850, a, a + Math.PI / 36);
-      ctx.closePath();
-      ctx.fill();
+      bctx.fillStyle = i % 2 === 0 ? 'rgba(255, 195, 70, 0.055)' : 'rgba(90, 140, 255, 0.03)';
+      bctx.beginPath();
+      bctx.moveTo(0, 0);
+      bctx.arc(0, 0, 850, a, a + Math.PI / 36);
+      bctx.closePath();
+      bctx.fill();
     }
-    ctx.restore();
+    bctx.restore();
 
     // 左右の花火アクセント
     const drawFirework = (cx: number, cy: number, radius: number, colorA: string, colorB: string) => {
       for (let i = 0; i < 24; i++) {
         const a = (i / 24) * Math.PI * 2;
-        const g = ctx.createLinearGradient(cx, cy, cx + Math.cos(a) * radius, cy + Math.sin(a) * radius);
+        const g = bctx.createLinearGradient(cx, cy, cx + Math.cos(a) * radius, cy + Math.sin(a) * radius);
         g.addColorStop(0, colorA);
         g.addColorStop(1, 'rgba(0,0,0,0)');
-        ctx.strokeStyle = g;
-        ctx.lineWidth = i % 2 === 0 ? 4 : 2;
-        ctx.beginPath();
-        ctx.moveTo(cx + Math.cos(a) * 14, cy + Math.sin(a) * 14);
-        ctx.lineTo(cx + Math.cos(a) * radius, cy + Math.sin(a) * radius);
-        ctx.stroke();
+        bctx.strokeStyle = g;
+        bctx.lineWidth = i % 2 === 0 ? 4 : 2;
+        bctx.beginPath();
+        bctx.moveTo(cx + Math.cos(a) * 14, cy + Math.sin(a) * 14);
+        bctx.lineTo(cx + Math.cos(a) * radius, cy + Math.sin(a) * radius);
+        bctx.stroke();
       }
-      const core = ctx.createRadialGradient(cx, cy, 2, cx, cy, 38);
+      const core = bctx.createRadialGradient(cx, cy, 2, cx, cy, 38);
       core.addColorStop(0, '#fffce6');
       core.addColorStop(0.5, colorB);
       core.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = core;
-      ctx.beginPath();
-      ctx.arc(cx, cy, 38, 0, Math.PI * 2);
-      ctx.fill();
+      bctx.fillStyle = core;
+      bctx.beginPath();
+      bctx.arc(cx, cy, 38, 0, Math.PI * 2);
+      bctx.fill();
     };
     drawFirework(165, 138, 128, 'rgba(255, 130, 40, 0.9)', 'rgba(255, 90, 20, 0.45)');
     drawFirework(1371, 138, 128, 'rgba(255, 220, 70, 0.9)', 'rgba(255, 120, 30, 0.45)');
@@ -996,46 +1002,61 @@ export function createLowerPanelTexture(onUpdate: () => void): CanvasTexture {
     drawFirework(1196, 82, 58, 'rgba(255, 110, 190, 0.75)', 'rgba(255, 80, 160, 0.3)');
 
     // 2. 外周アールデコ金・紅二重枠
-    const gold = ctx.createLinearGradient(0, 0, 0, h);
-    gold.addColorStop(0, '#ffe8a3');
-    gold.addColorStop(0.48, '#c48d2a');
-    gold.addColorStop(1, '#f4ca62');
-    ctx.strokeStyle = gold;
-    ctx.lineWidth = 10;
-    ctx.beginPath();
-    ctx.roundRect(14, 14, w - 28, h - 28, 22);
-    ctx.stroke();
-    ctx.strokeStyle = '#c82a20';
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.roundRect(26, 26, w - 52, h - 52, 16);
-    ctx.stroke();
+    bctx.strokeStyle = gold;
+    bctx.lineWidth = 10;
+    bctx.beginPath();
+    bctx.roundRect(14, 14, w - 28, h - 28, 22);
+    bctx.stroke();
+    bctx.strokeStyle = '#c82a20';
+    bctx.lineWidth = 4;
+    bctx.beginPath();
+    bctx.roundRect(26, 26, w - 52, h - 52, 16);
+    bctx.stroke();
 
     // 3. 中央ロゴ（13.0° 着席視点でコンパネ顎の遮蔽を避け、安全帯 y=148..395px に収める）
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.font = 'italic 900 19px "Hiragino Kaku Gothic ProN", "Yu Gothic", Arial, sans-serif';
-    ctx.fillStyle = '#ffe59c';
-    ctx.fillText('— CLASSIC A-TYPE MACHINE —', w / 2, 160);
+    bctx.textAlign = 'center';
+    bctx.textBaseline = 'middle';
+    bctx.font = 'italic 900 19px "Hiragino Kaku Gothic ProN", "Yu Gothic", Arial, sans-serif';
+    bctx.fillStyle = '#ffe59c';
+    bctx.fillText('— CLASSIC A-TYPE MACHINE —', w / 2, 160);
 
-    ctx.font = '900 60px "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", sans-serif';
-    ctx.lineJoin = 'round';
-    ctx.lineWidth = 13;
-    ctx.strokeStyle = '#1b0704';
-    ctx.strokeText('負けるな！サルドラちゃん', w / 2, 206);
-    ctx.lineWidth = 6;
-    ctx.strokeStyle = '#c61f16';
-    ctx.strokeText('負けるな！サルドラちゃん', w / 2, 206);
-    const logoGrad = ctx.createLinearGradient(0, 176, 0, 236);
+    bctx.font = '900 60px "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", sans-serif';
+    bctx.lineJoin = 'round';
+    bctx.lineWidth = 13;
+    bctx.strokeStyle = '#1b0704';
+    bctx.strokeText('負けるな！サルドラちゃん', w / 2, 206);
+    bctx.lineWidth = 6;
+    bctx.strokeStyle = '#c61f16';
+    bctx.strokeText('負けるな！サルドラちゃん', w / 2, 206);
+    const logoGrad = bctx.createLinearGradient(0, 176, 0, 236);
     logoGrad.addColorStop(0, '#fffce0');
     logoGrad.addColorStop(0.48, '#ffd248');
     logoGrad.addColorStop(1, '#ff7e18');
-    ctx.fillStyle = logoGrad;
-    ctx.fillText('負けるな！サルドラちゃん', w / 2, 206);
+    bctx.fillStyle = logoGrad;
+    bctx.fillText('負けるな！サルドラちゃん', w / 2, 206);
 
-    // 4. 下部配当表プレート帯（実図柄入り）
-    const stripY = 248;
-    const stripH = 140;
+    // 型式認証ラベル風小印字
+    bctx.textAlign = 'right';
+    bctx.fillStyle = 'rgba(220, 210, 185, 0.65)';
+    bctx.font = '600 14px monospace';
+    bctx.fillText('DAREDEMO ORIGINAL · MODEL DS-A01', w - 42, h - 28);
+  }
+
+  const entries: readonly { key: string; label: string; sub: string; color: string }[] = [
+    { key: 'seven_red', label: 'BIG', sub: '約220枚', color: '#ff4b3a' },
+    { key: 'bar', label: 'REG', sub: '約96枚', color: '#f2f4f8' },
+    { key: 'melon', label: '15枚', sub: 'スイカ', color: '#58e28c' },
+    { key: 'bell', label: '8枚', sub: 'ベル', color: '#ffd04a' },
+    { key: 'cherry', label: '2枚', sub: 'チェリー', color: '#ff6d82' },
+    { key: 'replay', label: 'REPLAY', sub: '再遊技', color: '#58c2ff' },
+  ];
+
+  const loadedImages = new Map<string, HTMLImageElement>();
+
+  const drawStrip = () => {
+    ctx.drawImage(baseCanvas, 0, 0);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
     ctx.fillStyle = 'rgba(5, 7, 16, 0.9)';
     ctx.strokeStyle = gold;
     ctx.lineWidth = 4;
@@ -1044,14 +1065,6 @@ export function createLowerPanelTexture(onUpdate: () => void): CanvasTexture {
     ctx.fill();
     ctx.stroke();
 
-    const entries: readonly { key: string; label: string; sub: string; color: string }[] = [
-      { key: 'seven_red', label: 'BIG', sub: '約220枚', color: '#ff4b3a' },
-      { key: 'bar', label: 'REG', sub: '約96枚', color: '#f2f4f8' },
-      { key: 'melon', label: '15枚', sub: 'スイカ', color: '#58e28c' },
-      { key: 'bell', label: '8枚', sub: 'ベル', color: '#ffd04a' },
-      { key: 'cherry', label: '2枚', sub: 'チェリー', color: '#ff6d82' },
-      { key: 'replay', label: 'REPLAY', sub: '再遊技', color: '#58c2ff' },
-    ];
     const colW = (w - 132) / entries.length;
     entries.forEach((e, idx) => {
       const cx = 66 + colW * (idx + 0.5);
@@ -1084,28 +1097,24 @@ export function createLowerPanelTexture(onUpdate: () => void): CanvasTexture {
       ctx.fillText(e.sub, cx, stripY + 123);
     });
 
-    // 型式認証ラベル風小印字
-    ctx.textAlign = 'right';
-    ctx.fillStyle = 'rgba(220, 210, 185, 0.65)';
-    ctx.font = '600 14px monospace';
-    ctx.fillText('DAREDEMO ORIGINAL · MODEL DS-A01', w - 42, h - 28);
-
     tex.needsUpdate = true;
     onUpdate();
   };
 
-  redraw();
+  drawStrip();
 
-  for (const key of ['seven_red', 'bar', 'melon', 'bell', 'cherry', 'replay']) {
-    const url = SYMBOL_IMAGES[key];
-    if (!url) continue;
-    const img = new Image();
-    img.decoding = 'async';
-    img.onload = () => {
-      loadedImages.set(key, img);
-      redraw();
-    };
-    img.src = url;
+  const keys = entries.map((e) => e.key).filter((key) => Boolean(SYMBOL_IMAGES[key]));
+  if (keys.length > 0) {
+    void Promise.all(keys.map((key) => loadSymbolImage(key).then((img) => [key, img] as const))).then((results) => {
+      let anyLoaded = false;
+      for (const [key, img] of results) {
+        if (img) {
+          loadedImages.set(key, img);
+          anyLoaded = true;
+        }
+      }
+      if (anyLoaded) drawStrip();
+    });
   }
 
   return tex;

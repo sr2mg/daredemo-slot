@@ -1,8 +1,8 @@
 import type { SfxDesign } from '../core/sfx/sfx-design.js';
 import { transposeDesign } from '../core/sfx/sfx-design.js';
-import { isPcmBgm } from '../audio/render.js';
-import type { ComposedBgmDef, PcmBgmDef } from '../audio/render.js';
-import type { OpllExports, SfxDef } from '../audio/opll-core.js';
+import { isPcmBgm } from '../audio/pcm-types.js';
+import type { ComposedBgmDef, PcmBgmDef } from '../audio/pcm-types.js';
+import type { OpllExports } from '../audio/opll-core.js';
 import type { SfxName } from './sfx-names.js';
 import { OPLL_CLOCK, OPLL_IMPORTS, OPLL_RATE, renderSequence, renderSequenceAsync } from '../audio/opll-core.js';
 import { arrangeSfx } from '../audio/sfx-arrange.js';
@@ -110,22 +110,68 @@ export class SfxPlayer {
       const design = resolveSfxAssign(name);
       if (design === null) {
         delete this.waves[name]; // 「なし」= 波形を持たない（play は無音で何もしない）
+        this.absentSfx.add(name);
       } else {
+        this.absentSfx.delete(name);
         this.waves[name] = this.renderDesign(design, this.keyRoot);
       }
     } catch {
       // 壊れた保存データ等はプリセットで再試行（プリセットは常に有効なレシピ）
+      this.absentSfx.delete(name);
       this.waves[name] = this.renderDesign(applyTier(PRESET_SFX[name], name), this.keyRoot);
     }
     delete this.buffers[name];
   }
 
+  /** 起動直後に先行生成する優先契機（最初の操作に直結する音） */
+  private static readonly PRIORITY_SFX: readonly SfxName[] = ['bet', 'lever', 'betLever', 'reelStop'];
+  /** 「なし」と解決済みの契機（play() 時に再レンダリングしないため） */
+  private absentSfx = new Set<SfxName>();
+  private sfxBatchTimer: ReturnType<typeof setTimeout> | null = null;
+  private sfxRenderGen = 0;
+
   /** 全契機の効果音を、現在の割り当て（自作/プリセット/なし）と BGM キーからレンダリングする */
-  private renderSfx(): void {
+  private renderSfx(deferRest = false): void {
     if (!this.exports) return;
-    for (const { name } of ASSIGNABLE_SFX) this.renderTrigger(name);
+    if (this.sfxBatchTimer !== null) {
+      clearTimeout(this.sfxBatchTimer);
+      this.sfxBatchTimer = null;
+    }
+    const gen = ++this.sfxRenderGen;
     this.wavesKeyRoot = this.keyRoot;
     this.buffers = {};
+    this.absentSfx.clear();
+
+    if (!deferRest) {
+      for (const { name } of ASSIGNABLE_SFX) this.renderTrigger(name);
+      return;
+    }
+
+    const prioritySet = new Set<SfxName>(SfxPlayer.PRIORITY_SFX);
+    const priorityNames = ASSIGNABLE_SFX.map((s) => s.name).filter((n) => prioritySet.has(n));
+    const restNames = ASSIGNABLE_SFX.map((s) => s.name).filter((n) => !prioritySet.has(n));
+
+    for (const name of priorityNames) this.renderTrigger(name);
+
+    const chunkSize = 3;
+    let cursor = 0;
+    const pumpRest = () => {
+      this.sfxBatchTimer = null;
+      if (this.sfxRenderGen !== gen || !this.exports) return;
+      const end = Math.min(restNames.length, cursor + chunkSize);
+      for (; cursor < end; cursor++) {
+        const name = restNames[cursor]!;
+        // play() が先行してこのキーで生成済みなら二重に焼かない
+        if (this.waves[name] !== undefined || this.absentSfx.has(name)) continue;
+        this.renderTrigger(name);
+      }
+      if (cursor < restNames.length) {
+        this.sfxBatchTimer = setTimeout(pumpRest, 0);
+      }
+    };
+    if (restNames.length > 0) {
+      this.sfxBatchTimer = setTimeout(pumpRest, 0);
+    }
   }
 
   /** 契機の割り当て変更後に、その効果音だけ作り直す（効果音作成パネルから呼ぶ） */
@@ -226,11 +272,21 @@ export class SfxPlayer {
   preload(): Promise<void> {
     this.loading ??= (async () => {
       const url = new URL('./emu2413.wasm', import.meta.url);
-      const bytes = await (await fetch(url)).arrayBuffer();
-      const { instance } = await WebAssembly.instantiate(bytes, OPLL_IMPORTS);
+      let instance: WebAssembly.Instance;
+      if (typeof WebAssembly.instantiateStreaming === 'function') {
+        try {
+          ({ instance } = await WebAssembly.instantiateStreaming(fetch(url), OPLL_IMPORTS));
+        } catch {
+          const bytes = await (await fetch(url)).arrayBuffer();
+          ({ instance } = await WebAssembly.instantiate(bytes, OPLL_IMPORTS));
+        }
+      } else {
+        const bytes = await (await fetch(url)).arrayBuffer();
+        ({ instance } = await WebAssembly.instantiate(bytes, OPLL_IMPORTS));
+      }
       this.exports = instance.exports as unknown as OpllExports;
       this.opll = this.exports.OPLL_new(OPLL_CLOCK, OPLL_RATE);
-      this.renderSfx();
+      this.renderSfx(true);
     })();
     return this.loading;
   }
@@ -467,10 +523,15 @@ export class SfxPlayer {
   play(name: SfxName, startAt?: number): number | null {
     if (!this.enabled) return null;
     try {
-      const wave = this.waves[name];
+      let wave = this.waves[name];
       if (!wave) {
-        void this.preload();
-        return null;
+        if (this.exports && !this.absentSfx.has(name)) {
+          this.renderTrigger(name);
+          wave = this.waves[name];
+        } else {
+          void this.preload();
+        }
+        if (!wave) return null;
       }
       const ctx = this.ensureCtx();
       let buffer = this.buffers[name];

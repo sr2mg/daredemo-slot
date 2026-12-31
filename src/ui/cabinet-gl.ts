@@ -54,6 +54,7 @@ import type { Material, Texture } from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
@@ -61,6 +62,9 @@ import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import cabinetCadUrl from './assets/cabinet-cad.glb?url';
 import type { StatusLamps } from './cabinet-fx.js';
+
+// Meshopt WASM デコーダをモジュール評価時に先行起動して GLB 復元の待ち時間を隠す
+void MeshoptDecoder.ready;
 import {
   bindCadMaterials,
   createCabinetMaterials,
@@ -304,6 +308,52 @@ const PAYLINE_COLORS: Record<number, Color> = {
 };
 
 export function createCabinetView(host: HTMLElement, options: CabinetOptions): CabinetView {
+  let disposed = false;
+  let sceneReady = false;
+  let pendingGltf: Group | null = null;
+  let pendingPanelTexture: Texture | null = null;
+  let applyCadScene: ((gltfScene: Group) => void) | null = null;
+  let applyPanelTexture: ((texture: Texture) => void) | null = null;
+
+  // ウォーターフォール解消: WebGLRenderer / PMREM / 手続き PBR 生成より先に
+  // CAD GLB と上部パネル画像のネットワーク取得を開始する
+  const gltfLoader = new GLTFLoader();
+  gltfLoader.setMeshoptDecoder(MeshoptDecoder);
+  gltfLoader.load(
+    cabinetCadUrl,
+    (gltf) => {
+      if (disposed) {
+        gltf.scene.traverse((obj) => {
+          const m = obj as Mesh;
+          if (!m.isMesh) return;
+          m.geometry.dispose();
+          const list = Array.isArray(m.material) ? m.material : [m.material];
+          for (const mat of list) mat.dispose();
+        });
+        return;
+      }
+      if (sceneReady && applyCadScene) applyCadScene(gltf.scene);
+      else pendingGltf = gltf.scene;
+    },
+    undefined,
+    (err) => {
+      console.warn('Failed to load CAD cabinet GLB:', err);
+    },
+  );
+
+  if (options.panelImage) {
+    new TextureLoader().load(options.panelImage, (texture) => {
+      if (disposed) {
+        texture.dispose();
+        return;
+      }
+      texture.colorSpace = SRGBColorSpace;
+      texture.anisotropy = 8;
+      if (sceneReady && applyPanelTexture) applyPanelTexture(texture);
+      else pendingPanelTexture = texture;
+    });
+  }
+
   const canvas = document.createElement('canvas');
   canvas.className = 'cabinet-canvas';
   canvas.setAttribute('aria-hidden', 'true');
@@ -313,6 +363,7 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
   try {
     renderer = new WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
   } catch (error) {
+    disposed = true;
     canvas.remove();
     throw error;
   }
@@ -328,7 +379,6 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
       Math.min(window.innerWidth || 9999, window.innerHeight || 9999) <= 600);
   const maxPixelRatio = options.maxPixelRatio ?? (isMobileGpu ? 2 : 3);
 
-  let disposed = false;
   let rafId = 0;
   let loopReady = false;
   let width = 0;
@@ -419,42 +469,25 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
     }
   };
 
-  // --- Code-CAD GLB（OpenCASCADE 42 ノード）の読み込み ----------------------
+  // --- Code-CAD GLB（OpenCASCADE 55 ノード）の適用ハンドラ ------------------
   const cadGroup = new Group();
   shell.add(cadGroup);
   const cadGeometries: BufferGeometry[] = [];
   let cadLoaded = false;
 
-  new GLTFLoader().load(
-    cabinetCadUrl,
-    (gltf) => {
-      if (disposed) {
-        gltf.scene.traverse((obj) => {
-          const m = obj as Mesh;
-          if (!m.isMesh) return;
-          m.geometry.dispose();
-          const list = Array.isArray(m.material) ? m.material : [m.material];
-          for (const mat of list) mat.dispose();
-        });
-        return;
-      }
-      bindCadMaterials(gltf.scene, mats);
-      gltf.scene.traverse((obj) => {
-        const m = obj as Mesh;
-        if (m.isMesh) cadGeometries.push(m.geometry);
-      });
-      cadGroup.add(gltf.scene);
-      cadLoaded = true;
-      renderer.shadowMap.needsUpdate = true;
-      requestRender();
-    },
-    undefined,
-    (err) => {
-      console.warn('Failed to load CAD cabinet GLB:', err);
-    },
-  );
+  applyCadScene = (gltfScene: Group) => {
+    bindCadMaterials(gltfScene, mats);
+    gltfScene.traverse((obj) => {
+      const m = obj as Mesh;
+      if (m.isMesh) cadGeometries.push(m.geometry);
+    });
+    cadGroup.add(gltfScene);
+    cadLoaded = true;
+    renderer.shadowMap.needsUpdate = true;
+    requestRender();
+  };
 
-  // --- Zone 2: 上部バックライトパネル（panel.png 2.105:1 厳密収容） ---------
+  // --- Zone 2: 上部バックライトパネル（panel.webp 2.105:1 厳密収容） ---------
   const up = CABINET_SPEC.upperPanel;
   const artMaterial = track(new MeshBasicMaterial({ color: 0xffffff, toneMapped: false }));
   const setArt = (texture: Texture) => {
@@ -462,18 +495,10 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
     artMaterial.needsUpdate = true;
   };
   setArt(track(placeholderArt()));
-  if (options.panelImage) {
-    new TextureLoader().load(options.panelImage, (texture) => {
-      if (disposed) {
-        texture.dispose();
-        return;
-      }
-      texture.colorSpace = SRGBColorSpace;
-      texture.anisotropy = 8;
-      setArt(track(texture));
-      requestRender();
-    });
-  }
+  applyPanelTexture = (texture: Texture) => {
+    setArt(track(texture));
+    requestRender();
+  };
   const upperArt = add(new PlaneGeometry(mm(up.artWidth), mm(up.artHeight)), artMaterial);
   upperArt.position.set(0, mm(up.centerY), mm(up.frontZ));
   upperArt.castShadow = false;
@@ -1455,6 +1480,17 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
 
   applyLayout();
   loopReady = true;
+  sceneReady = true;
+  if (pendingGltf !== null) {
+    const sceneToApply: Group = pendingGltf;
+    pendingGltf = null;
+    applyCadScene(sceneToApply);
+  }
+  if (pendingPanelTexture !== null) {
+    const texToApply: Texture = pendingPanelTexture;
+    pendingPanelTexture = null;
+    applyPanelTexture(texToApply);
+  }
   requestRender();
 
   return {
@@ -1551,7 +1587,6 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
               ? Math.sin((t / 0.22) * (Math.PI / 2))
               : Math.exp(-(t - 0.22) * 7.5) * Math.cos((t - 0.22) * 11.5);
           leverPivot.rotation.x = LEVER_REST + 0.32 * down * (t < 1 ? 1 : 0);
-          renderer.shadowMap.needsUpdate = true;
           return t >= 1;
         });
       } else {
@@ -1561,7 +1596,6 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
         animations.set(control, (now) => {
           const t = Math.min(1, (now - start) / duration);
           target.cap.position.y = target.restY - target.travel * Math.sin(Math.PI * t);
-          renderer.shadowMap.needsUpdate = true;
           return t >= 1;
         });
       }

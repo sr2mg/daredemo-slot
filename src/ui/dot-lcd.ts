@@ -334,59 +334,82 @@ export function createDotLcdUnit(): DotLcdUnit {
   texture.magFilter = LinearFilter;
   texture.anisotropy = 4;
 
+  const pad = 1.5;
+  const dotSize = CELL_PX - pad * 2;
+  const r = 2.0;
+
+  // 静的ベース（暗褐色背景グラデ + 1,152 個の消灯ゴーストドット）を初回 1 回だけ焼く
+  const baseCanvas = document.createElement('canvas');
+  baseCanvas.width = DOT_CANVAS_W;
+  baseCanvas.height = DOT_CANVAS_H;
+  const baseCtx = baseCanvas.getContext('2d')!;
+  const bg = baseCtx.createLinearGradient(0, 0, 0, DOT_CANVAS_H);
+  bg.addColorStop(0, '#0c0805');
+  bg.addColorStop(0.5, '#120b05');
+  bg.addColorStop(1, '#090603');
+  baseCtx.fillStyle = bg;
+  baseCtx.fillRect(0, 0, DOT_CANVAS_W, DOT_CANVAS_H);
+  baseCtx.fillStyle = DOT_PALETTE[0]!;
+  for (let y = 0; y < DOT_LCD_H; y++) {
+    for (let x = 0; x < DOT_LCD_W; x++) {
+      baseCtx.beginPath();
+      baseCtx.roundRect(x * CELL_PX + pad, y * CELL_PX + pad, dotSize, dotSize, r);
+      baseCtx.fill();
+    }
+  }
+
+  // 点灯ドット 7 色分のグロー付きスプライトを事前生成（毎フレームの shadowBlur 再計算を排除）
+  const glowMargin = 9;
+  const spriteSize = CELL_PX + glowMargin * 2;
+  const dotSprites: (HTMLCanvasElement | null)[] = [null];
+  for (let idx = 1; idx < DOT_PALETTE.length; idx++) {
+    const col = DOT_PALETTE[idx]!;
+    const sp = document.createElement('canvas');
+    sp.width = spriteSize;
+    sp.height = spriteSize;
+    const sctx = sp.getContext('2d')!;
+    sctx.fillStyle = col;
+    sctx.shadowColor = col;
+    sctx.shadowBlur = idx === 6 || idx === 7 ? 7 : 5;
+    sctx.beginPath();
+    sctx.roundRect(glowMargin + pad, glowMargin + pad, dotSize, dotSize, r);
+    sctx.fill();
+    dotSprites.push(sp);
+  }
+
+  const sheen = ctx.createLinearGradient(0, 0, 0, DOT_CANVAS_H);
+  sheen.addColorStop(0, 'rgba(255,255,255,0.06)');
+  sheen.addColorStop(0.3, 'rgba(0,0,0,0)');
+  sheen.addColorStop(1, 'rgba(0,0,0,0.14)');
+
   const fb = new DotFramebuffer(DOT_LCD_W, DOT_LCD_H);
+  const prevPixels = new Uint8Array(DOT_LCD_W * DOT_LCD_H);
+  let hasPainted = false;
   let customRenderer: DotLcdCustomRenderer | null = null;
   let rawOverride: Uint8Array | null = null;
   let lastDrawMs = -Infinity;
 
   const paintCanvas = () => {
-    // 暗褐色〜黒の LCD パネル基板背景
-    const bg = ctx.createLinearGradient(0, 0, 0, DOT_CANVAS_H);
-    bg.addColorStop(0, '#0c0805');
-    bg.addColorStop(0.5, '#120b05');
-    bg.addColorStop(1, '#090603');
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, DOT_CANVAS_W, DOT_CANVAS_H);
+    ctx.drawImage(baseCanvas, 0, 0);
 
-    // 物理ドット描画（角丸 9×9 px、セル 12×12 px → 3px の暗い画素ピッチ格子）
-    const pad = 1.5;
-    const dotSize = CELL_PX - pad * 2;
-    const r = 2.0;
-
-    // 1 パス目: 消灯ゴーストドット（実機 STN / LED マトリクス特有の格子感）
-    ctx.fillStyle = DOT_PALETTE[0]!;
+    // 点灯ドットのみ事前ベイク済みスプライトで転送
     for (let y = 0; y < DOT_LCD_H; y++) {
+      const rowOff = y * DOT_LCD_W;
+      const py = y * CELL_PX - glowMargin;
       for (let x = 0; x < DOT_LCD_W; x++) {
-        ctx.beginPath();
-        ctx.roundRect(x * CELL_PX + pad, y * CELL_PX + pad, dotSize, dotSize, r);
-        ctx.fill();
-      }
-    }
-
-    // 2 パス目: 点灯ドット＋微弱なにじみ
-    for (let y = 0; y < DOT_LCD_H; y++) {
-      for (let x = 0; x < DOT_LCD_W; x++) {
-        const idx = fb.pixels[y * DOT_LCD_W + x]!;
+        const idx = fb.pixels[rowOff + x]!;
         if (idx === 0) continue;
-        const col = DOT_PALETTE[idx] ?? DOT_PALETTE[2]!;
-        ctx.fillStyle = col;
-        ctx.shadowColor = col;
-        ctx.shadowBlur = idx === 6 || idx === 7 ? 7 : 5;
-        ctx.beginPath();
-        ctx.roundRect(x * CELL_PX + pad, y * CELL_PX + pad, dotSize, dotSize, r);
-        ctx.fill();
+        const sprite = dotSprites[idx] ?? dotSprites[2]!;
+        ctx.drawImage(sprite, x * CELL_PX - glowMargin, py);
       }
     }
-    ctx.shadowBlur = 0;
 
-    // 3 パス目: 極微細な水平スキャン陰影（ガラス越し液晶の質感）
-    const sheen = ctx.createLinearGradient(0, 0, 0, DOT_CANVAS_H);
-    sheen.addColorStop(0, 'rgba(255,255,255,0.06)');
-    sheen.addColorStop(0.3, 'rgba(0,0,0,0)');
-    sheen.addColorStop(1, 'rgba(0,0,0,0.14)');
+    // ガラス越し液晶の微細スキャン陰影
     ctx.fillStyle = sheen;
     ctx.fillRect(0, 0, DOT_CANVAS_W, DOT_CANVAS_H);
 
+    prevPixels.set(fb.pixels);
+    hasPainted = true;
     texture.needsUpdate = true;
   };
 
@@ -408,6 +431,17 @@ export function createDotLcdUnit(): DotLcdUnit {
         customRenderer(fb, nowMs, input);
       } else {
         renderDotLcdScene(fb, nowMs, input);
+      }
+      // 前フレームと完全一致なら再描画と GPU 転送を丸ごとスキップ
+      if (hasPainted) {
+        let same = true;
+        for (let i = 0; i < fb.pixels.length; i++) {
+          if (fb.pixels[i] !== prevPixels[i]) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return false;
       }
       paintCanvas();
       return true;

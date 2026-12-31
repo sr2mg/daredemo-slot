@@ -1,3 +1,5 @@
+import type { SfxDef } from './opll-core.js';
+
 /**
  * オーディオ層の出力形式。UIプレイヤー(sfx-player)がそのまま再生できる
  * モノラル/ステレオPCM+ループ区間。audio層はuiへ依存しないため、型はここが所有し、
@@ -19,3 +21,8 @@ export interface PcmBgmDef {
    */
   transient?: boolean;
 }
+
+export type ComposedBgmDef = (SfxDef & { loopStart: number; loopEnd: number }) | PcmBgmDef;
+
+export const isPcmBgm = (def: ComposedBgmDef): def is PcmBgmDef =>
+  'kind' in def && def.kind === 'pcm';

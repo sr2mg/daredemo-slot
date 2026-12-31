@@ -151,9 +151,10 @@ export function createCabinetMaterials(): CabinetMaterialBank {
   const prismDotMapR = track(createPrismCellEmissiveMap(3, 1));
   prismDotMapR.repeat.set(0.8482, 1.4844);
   prismDotMapR.offset.set(-1.893, -3.094);
-  const prismDotMapL = track(createPrismCellEmissiveMap(3, 1));
+  const prismDotMapL = track(prismDotMapR.clone());
   prismDotMapL.repeat.set(0.8482, 1.4844);
   prismDotMapL.offset.set(2.893, -3.094);
+  prismDotMapL.needsUpdate = true;
   const medalMaps = createMedalMaps();
   if (medalMaps.map) track(medalMaps.map);
   track(medalMaps.roughnessMap);

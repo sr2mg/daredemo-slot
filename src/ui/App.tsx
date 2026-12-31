@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import { availableBets, hasMultipleBets, lotteryFor } from '../core/bet-modes.js';
 import { GameSession, initialState } from '../core/game.js';
@@ -8,16 +8,11 @@ import type { NavDisplay } from '../core/nav.js';
 import { Xoshiro128 } from '../core/rng.js';
 import type { EngineState, GameEvent, MachineDef } from '../core/types.js';
 import { machines } from '../machines/index.js';
-import { checkLayout, validateMachine } from '../core/validate.js';
-import { EditorPanel } from './editor.js';
-import { compose } from '../core/music/compose.js';
 // 曲を作る画面は作曲スタジオ(bgm.html)へ一本化した。ゲーム側は試聴と BB/RB への
 // 割り当てだけを持ち、スタジオ一式(タイムライン・診断・ラボ)はバンドルへ入れない。
-import { BgmAssignPanel } from './bgm-assign-panel.js';
-import { loadBgmVolume, resolveAssign } from './bgm-library.js';
-import { bgmCacheKey, renderComposedBgm } from '../audio/render.js';
-import { SfxDesignerPanel } from './sfx-designer.js';
-import { CompliancePanel, GuidePanel, LayoutPanel, SpecPanel } from './panels.js';
+// 作曲・編曲エンジン本体はボーナス開始時およびアイドル時に遅延ロードする。
+import { loadBgmVolume } from './bgm-volume.js';
+import { GuidePanel } from './guide-panel.js';
 import type { SfxName } from './sfx-names.js';
 import { decodeMachine, parseShareHash } from './share.js';
 import { SfxPlayer } from './sfx-player.js';
@@ -38,7 +33,6 @@ import {
   payoutSchedule,
   statusLamps,
 } from './cabinet-fx.js';
-import { SoundTestPanel } from './sound-test.js';
 import {
   ACCEL_MS,
   arrivalAt,
@@ -112,6 +106,49 @@ const CUSTOM_KEY = 'daredemo.customMachines.v1';
 const MACHINE_KEY = 'daredemo.machine.v1';
 /** 大画面モード。モニターを使う人は再訪時も同じ表示にする */
 const LARGE_DISPLAY_KEY = 'daredemo.largeDisplay.v1';
+
+const LazyEditorPanel = lazy(() =>
+  import('./editor.js').then((m) => ({ default: m.EditorPanel })),
+);
+const LazySoundTestPanel = lazy(() =>
+  import('./sound-test.js').then((m) => ({ default: m.SoundTestPanel })),
+);
+const LazyBgmAssignPanel = lazy(() =>
+  import('./bgm-assign-panel.js').then((m) => ({ default: m.BgmAssignPanel })),
+);
+const LazySfxDesignerPanel = lazy(() =>
+  import('./sfx-designer.js').then((m) => ({ default: m.SfxDesignerPanel })),
+);
+const LazyLabPanels = lazy(() =>
+  import('./panels.js').then((m) => ({
+    default: ({ machine }: { machine: MachineDef }) => (
+      <>
+        <m.SpecPanel key={`spec-${machine.name}`} machine={machine} />
+        <m.LayoutPanel key={`layout-${machine.name}`} machine={machine} />
+        <m.CompliancePanel key={`comp-${machine.name}`} machine={machine} />
+      </>
+    ),
+  })),
+);
+
+let bgmEnginePromise: Promise<{
+  compose: typeof import('../core/music/compose.js').compose;
+  bgmCacheKey: typeof import('../audio/render.js').bgmCacheKey;
+  renderComposedBgm: typeof import('../audio/render.js').renderComposedBgm;
+  resolveAssign: typeof import('./bgm-library.js').resolveAssign;
+}> | null = null;
+
+const loadBgmEngine = () =>
+  (bgmEnginePromise ??= Promise.all([
+    import('../core/music/compose.js'),
+    import('../audio/render.js'),
+    import('./bgm-library.js'),
+  ]).then(([c, r, l]) => ({
+    compose: c.compose,
+    bgmCacheKey: r.bgmCacheKey,
+    renderComposedBgm: r.renderComposedBgm,
+    resolveAssign: l.resolveAssign,
+  })));
 
 /** ツールタブ。遊ぶ場所（筐体）は左ステージに常時表示し、道具は右ドックで役割別に分ける */
 type TabId = 'play' | 'sound' | 'build' | 'lab';
@@ -404,6 +441,7 @@ export function App() {
     (v): v is 'random' | number => v === 'random' || (Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 6),
   );
   const [tab, setTab] = useState<TabId>(loadTab);
+  const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<TabId>>(() => new Set([loadTab()]));
 
   /**
    * 筐体の立体表示（cabinet-gl.ts）。操作の受け口は DOM のボタンのままで、透明にしたボタンを
@@ -457,6 +495,7 @@ export function App() {
 
   const selectTab = useCallback((next: TabId) => {
     setTab(next);
+    setVisitedTabs((prev) => (prev.has(next) ? prev : new Set([...prev, next])));
     try {
       localStorage.setItem(TAB_KEY, next);
     } catch {
@@ -867,10 +906,11 @@ export function App() {
         // BGM 作成パネルの割り当て（自作曲 or プリセット曲）を鳴らす。通常はキャッシュ済みだが、
         // 未レンダリングならレンダリング完了後にインする（ボーナスは数十秒続くので間に合う）
         const slot = kindOf(event.bonusStarted!) === 'rb' ? 'rb' : 'bb';
-        const song = resolveAssign(slot);
         const requestedAt = performance.now();
         void (async () => {
           try {
+            const { compose, bgmCacheKey, renderComposedBgm, resolveAssign } = await loadBgmEngine();
+            const song = resolveAssign(slot);
             const piece = compose(song.options);
             // 2A03等の重い合成はチャンク化された非同期経路で行い、リール操作を固めない。
             const def = await renderComposedBgm(piece, song.options);
@@ -1034,32 +1074,64 @@ export function App() {
   }, [playSfx, pushLog]);
 
   // 効果音の事前レンダリング（WASM 取得含む。AudioContext はまだ作らない）。
-  // BB/RB に割り当て済みの自作 BGM も先に OPLL レンダリングしておく
+  // BB/RB に割り当て済みの自作 BGM は初期描画・GLB 読込を邪魔しないようアイドル時に先行レンダリングする
   useEffect(() => {
     const sfx = sfxRef.current;
     if (!sfx) return;
     sfx.setBgmVolume(loadBgmVolume() / 100);
-    void (async () => {
-      await sfx.preload();
-      for (const slot of ['bb', 'rb'] as const) {
-        const song = resolveAssign(slot);
+    void sfx.preload();
+
+    let cancelled = false;
+    let idleId: number | null = null;
+    let timerId: number | null = null;
+    const warmBgm = () => {
+      void (async () => {
         try {
-          const piece = compose(song.options);
-          const def = await renderComposedBgm(piece, song.options);
-          void sfx.ensureComposedBgm(bgmCacheKey(song.options), def);
+          const { compose, bgmCacheKey, renderComposedBgm, resolveAssign } = await loadBgmEngine();
+          if (cancelled) return;
+          await sfx.preload();
+          for (const slot of ['bb', 'rb'] as const) {
+            if (cancelled) return;
+            const song = resolveAssign(slot);
+            try {
+              const piece = compose(song.options);
+              const def = await renderComposedBgm(piece, song.options);
+              if (cancelled) return;
+              void sfx.ensureComposedBgm(bgmCacheKey(song.options), def);
+            } catch {
+              // 壊れた保存データはボーナス開始時にプリセットへフォールバックされる
+            }
+          }
         } catch {
-          // 壊れた保存データはボーナス開始時にプリセットへフォールバックされる
+          // 遅延読み込み失敗時はボーナス開始時に再試行される
         }
+      })();
+    };
+
+    if (typeof window.requestIdleCallback === 'function') {
+      timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        idleId = window.requestIdleCallback(warmBgm, { timeout: 2500 });
+      }, 1500);
+    } else {
+      timerId = window.setTimeout(warmBgm, 2500);
+    }
+
+    return () => {
+      cancelled = true;
+      if (idleId !== null && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleId);
       }
-    })();
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
   }, []);
 
   // 共有リンク（#m=...）からの機種読み込み
   useEffect(() => {
     const payload = parseShareHash(location.hash);
     if (!payload) return;
-    void decodeMachine(payload)
-      .then((def) => {
+    void Promise.all([decodeMachine(payload), import('../core/validate.js')])
+      .then(([def, { checkLayout, validateMachine }]) => {
         const { errors } = validateMachine(def);
         if (errors.length > 0 || !checkLayout(def).ok) throw new Error('invalid shared machine');
         // 同名の別内容カスタムがあるときは上書きせず別名にする
@@ -1876,9 +1948,13 @@ export function App() {
                 </span>
               </section>
 
-              <SoundTestPanel player={sfxRef.current!} />
-              <BgmAssignPanel player={sfxRef.current!} />
-              <SfxDesignerPanel player={sfxRef.current!} />
+              {visitedTabs.has('sound') && (
+                <Suspense fallback={<p className="panel-note">読み込み中…</p>}>
+                  <LazySoundTestPanel player={sfxRef.current!} />
+                  <LazyBgmAssignPanel player={sfxRef.current!} />
+                  <LazySfxDesignerPanel player={sfxRef.current!} />
+                </Suspense>
+              )}
               <p className="panel-note credit-note">
                 音源コア:{' '}
                 <a href="https://github.com/digital-sound-antiques/emu2413" target="_blank" rel="noreferrer">
@@ -1889,18 +1965,24 @@ export function App() {
             </div>
 
             <div className="tab-content" hidden={tab !== 'build'}>
-              <EditorPanel
-                key={`edit-${machine.name}`}
-                machine={machine}
-                onSave={saveCustom}
-                defaultTier={customs.length === 0 ? 'easy' : 'normal'}
-              />
+              {visitedTabs.has('build') && (
+                <Suspense fallback={<p className="panel-note">読み込み中…</p>}>
+                  <LazyEditorPanel
+                    key={`edit-${machine.name}`}
+                    machine={machine}
+                    onSave={saveCustom}
+                    defaultTier={customs.length === 0 ? 'easy' : 'normal'}
+                  />
+                </Suspense>
+              )}
             </div>
 
             <div className="tab-content" hidden={tab !== 'lab'}>
-              <SpecPanel key={`spec-${machine.name}`} machine={machine} />
-              <LayoutPanel key={`layout-${machine.name}`} machine={machine} />
-              <CompliancePanel key={`comp-${machine.name}`} machine={machine} />
+              {visitedTabs.has('lab') && (
+                <Suspense fallback={<p className="panel-note">読み込み中…</p>}>
+                  <LazyLabPanels machine={machine} />
+                </Suspense>
+              )}
             </div>
           </div>
         </aside>

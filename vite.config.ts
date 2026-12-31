@@ -1,6 +1,44 @@
 import { fileURLToPath, URL } from 'node:url';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vitest/config';
+import type { HtmlTagDescriptor, Plugin } from 'vite';
+
+/**
+ * スロット本体（index.html）の初期描画に必須な 3D CAD GLB と上部パネル WebP へ
+ * <link rel="preload"> を注入し、JS 評価待ちのウォーターフォールを解消する。
+ */
+function preloadCriticalAssets(): Plugin {
+  let base = '/';
+  return {
+    name: 'preload-critical-assets',
+    configResolved(config) {
+      base = config.base.endsWith('/') ? config.base : `${config.base}/`;
+    },
+    transformIndexHtml: {
+      order: 'post',
+      handler(_html, ctx) {
+        if (!ctx.bundle || !ctx.path.endsWith('/index.html')) return [];
+        const tags: HtmlTagDescriptor[] = [];
+        for (const fileName of Object.keys(ctx.bundle)) {
+          if (/^assets\/cabinet-cad-.*\.glb$/.test(fileName)) {
+            tags.push({
+              tag: 'link',
+              attrs: { rel: 'preload', href: `${base}${fileName}`, as: 'fetch', crossorigin: 'anonymous' },
+              injectTo: 'head',
+            });
+          } else if (/^assets\/panel-.*\.webp$/.test(fileName)) {
+            tags.push({
+              tag: 'link',
+              attrs: { rel: 'preload', href: `${base}${fileName}`, as: 'image', crossorigin: 'anonymous', fetchpriority: 'high' },
+              injectTo: 'head',
+            });
+          }
+        }
+        return tags;
+      },
+    },
+  };
+}
 
 /**
  * テストは 2 層:
@@ -10,7 +48,7 @@ import { defineConfig } from 'vitest/config';
  * .claude/ 配下（worktree のコピー）は常に除外する。
  */
 export default defineConfig(({ mode }) => ({
-  plugins: [react()],
+  plugins: [react(), preloadCriticalAssets()],
   base: '/daredemo-slot/',
   assetsInclude: ['**/*.glb'],
   build: {
