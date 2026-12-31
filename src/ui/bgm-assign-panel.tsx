@@ -102,6 +102,7 @@ export function BgmAssignPanel({ player }: { player: SfxPlayer }) {
   return (
     <details
       className="panel"
+      open
       // スタジオで保存した曲を、パネルを開いたときに読み直す(別タブで作ってから戻る使い方)。
       onToggle={(e) => {
         if ((e.currentTarget as HTMLDetailsElement).open) setSongs(loadSongs());

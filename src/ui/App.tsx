@@ -52,6 +52,11 @@ import {
 import type { MotorCommand } from './reel-motor.js';
 import { calculateLargeDisplayMetrics } from './display-mode.js';
 import type { BrowserViewport } from './display-mode.js';
+import { initialPlayStats, recordGameResult } from './play-stats.js';
+import type { PlayStats } from './play-stats.js';
+import { DataLampBar, SlumpCard } from './data-counter.js';
+import type { StatusChipItem } from './data-counter.js';
+import './slot-page.css';
 
 /**
  * プレイヤー画面（docs/design/05-config-schema.md WebUI 構成）。
@@ -106,15 +111,56 @@ const MACHINE_KEY = 'daredemo.machine.v1';
 /** 大画面モード。モニターを使う人は再訪時も同じ表示にする */
 const LARGE_DISPLAY_KEY = 'daredemo.largeDisplay.v1';
 
-/** ツールタブ。遊ぶ場所（筐体）は常時表示で、道具だけを役割別に分ける */
+/** ツールタブ。遊ぶ場所（筐体）は左ステージに常時表示し、道具は右ドックで役割別に分ける */
 type TabId = 'play' | 'sound' | 'build' | 'lab';
 const TAB_KEY = 'daredemo.activeTab.v1';
 const TABS: readonly { id: TabId; label: string }[] = [
-  { id: 'play', label: '🎮 あそぶ' },
-  { id: 'sound', label: '🎵 サウンド' },
-  { id: 'build', label: '🔧 機種づくり' },
-  { id: 'lab', label: '🔬 検定・実測' },
+  { id: 'play', label: 'プレイ' },
+  { id: 'sound', label: 'サウンド' },
+  { id: 'build', label: '機種づくり' },
+  { id: 'lab', label: '検定・実測' },
 ];
+
+type LogTone = 'normal' | 'win' | 'bonus' | 'feature' | 'debug';
+interface LogEntry {
+  id: number;
+  game: number;
+  text: string;
+  tone: LogTone;
+}
+
+function TabIcon({ id }: { id: TabId }) {
+  switch (id) {
+    case 'play':
+      return (
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="M3 17l6-6 4 4 8-8" />
+          <path d="M14 7h7v7" />
+        </svg>
+      );
+    case 'sound':
+      return (
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="M9 18V5l12-2v13" />
+          <circle cx="6" cy="18" r="3" />
+          <circle cx="18" cy="16" r="3" />
+        </svg>
+      );
+    case 'build':
+      return (
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2-2 2.5-2.5z" />
+        </svg>
+      );
+    case 'lab':
+      return (
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="M9 3h6" />
+          <path d="M10 3v6l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3" />
+        </svg>
+      );
+  }
+}
 
 function loadTab(): TabId {
   const v = localStorage.getItem(TAB_KEY);
@@ -284,7 +330,11 @@ export function App() {
   const [armed, setArmed] = useState(false);
   const [reels, setReels] = useState<ReelView[]>(() => freshReels(machines[0]!));
   const [lastEvent, setLastEvent] = useState<GameEvent | null>(null);
-  const [log, setLog] = useState<string[]>([]);
+  const [log, setLog] = useState<LogEntry[]>([]);
+  const logSeqRef = useRef(0);
+  const [playStats, setPlayStats] = useState<PlayStats>(initialPlayStats);
+  const playStatsRef = useRef(playStats);
+  playStatsRef.current = playStats;
   const [debug, setDebug] = usePersistentState('daredemo.debugMode.v1', false, oneOf(true, false));
   const [largeDisplay, setLargeDisplay] = usePersistentState(LARGE_DISPLAY_KEY, false, oneOf(true, false));
   const browserViewport = useBrowserViewport();
@@ -378,17 +428,7 @@ export function App() {
       return;
     }
     setCabinetView(view);
-    // 筐体は画面の高さいっぱいに作るので、上に機種選択の行がある分だけ操作部が画面の下へはみ出す。
-    // 開いた直後に 1 回だけ、操作部の下端が見える位置まで送る
-    // （読み込み直後はブラウザがスクロール位置を復元して上書きするので、少し待ってから）
-    const scrollTimer = window.setTimeout(() => {
-      const crop = host.parentElement;
-      if (crop && crop.getBoundingClientRect().bottom > window.innerHeight) {
-        crop.scrollIntoView({ block: 'end' });
-      }
-    }, 300);
     return () => {
-      window.clearTimeout(scrollTimer);
       view.dispose();
       setCabinetView(null);
     };
@@ -436,8 +476,11 @@ export function App() {
   /** 前回リールが回り始めた時刻（performance.now）。ウエイトの起点 */
   const lastSpinStartRef = useRef(-Infinity);
 
-  const pushLog = useCallback((line: string) => {
-    setLog((prev) => [line, ...prev].slice(0, 10));
+  const pushLog = useCallback((text: string, tone: LogTone = 'normal', gameOverride?: number) => {
+    logSeqRef.current += 1;
+    const id = logSeqRef.current;
+    const game = gameOverride ?? playStatsRef.current.totalGames;
+    setLog((prev) => [{ id, game, text, tone }, ...prev].slice(0, 12));
   }, []);
 
   /**
@@ -538,6 +581,7 @@ export function App() {
     setReels(freshReels(next));
     setLastEvent(null);
     setLog([]);
+    setPlayStats(initialPlayStats());
     setForceSel('');
     setInstantSel(next.bonuses[0]?.id ?? '');
     setNavDisplay(null);
@@ -699,7 +743,25 @@ export function App() {
       if (event.ctExited) parts.push('CT 終了');
       // SB（普通役物）は地味さが本体なので開始・終了を騒がない（実機も告知しない）
       const kindOf = (id: string) => machineRef.current.bonuses.find((b) => b.id === id)?.kind;
-      if (event.bonusStarted && kindOf(event.bonusStarted) !== 'sb') {
+      const startedKind = event.bonusStarted ? kindOf(event.bonusStarted) : undefined;
+      const endedKind = event.bonusEnded ? kindOf(event.bonusEnded) : undefined;
+      const nextStats = recordGameResult(playStatsRef.current, {
+        bet: session.bet,
+        payout: event.payout,
+        bonusStarted:
+          event.bonusStarted && startedKind
+            ? {
+                id: event.bonusStarted,
+                kind: startedKind,
+                label: ROLE_LABEL[event.bonusStarted] ?? event.bonusStarted,
+              }
+            : null,
+        bonusEnded: event.bonusEnded && endedKind ? { id: event.bonusEnded, kind: endedKind } : null,
+        inBonus: state.base.type === 'bonus',
+      });
+      playStatsRef.current = nextStats;
+      setPlayStats(nextStats);
+      if (event.bonusStarted && startedKind !== 'sb') {
         parts.push(`▶ ${ROLE_LABEL[event.bonusStarted] ?? event.bonusStarted} 開始！`);
         setFlashKey((k) => k + 1); // ボーナス確定フラッシュ
       }
@@ -760,7 +822,17 @@ export function App() {
       if (event.bonusEnded && kindOf(event.bonusEnded) !== 'sb') parts.push(`■ ボーナス終了`);
       if (event.rtEntered) parts.push(`RT 突入`);
       if (event.rtExited) parts.push(`RT 終了`);
-      if (parts.length > 0) pushLog(parts.join(' '));
+      if (parts.length > 0) {
+        const tone: LogTone =
+          bonusStart || event.bonusEnded
+            ? 'bonus'
+            : event.lidReleased || event.ctEntered || event.rtEntered || navNotes.length > 0
+              ? 'feature'
+              : event.wins.length > 0
+                ? 'win'
+                : 'normal';
+        pushLog(parts.join(' '), tone, nextStats.totalGames);
+      }
       return { state, event };
     },
     [pushLog, startPayout, stopPayout],
@@ -843,9 +915,9 @@ export function App() {
       }
       if (result === null) return;
       if (result.event.bonusStarted === bonusId) {
-        pushLog('⚡ 即入賞（教材モード・目押し省略）');
+        pushLog('⚡ 即入賞（教材モード・目押し省略）', 'debug');
       } else {
-        pushLog(`⚠ 即入賞できず（${ROLE_LABEL[bonusId] ?? bonusId} を揃えられる状態ではないかも）`);
+        pushLog(`⚠ 即入賞できず（${ROLE_LABEL[bonusId] ?? bonusId} を揃えられる状態ではないかも）`, 'debug');
       }
     },
     [settleSession, pushLog],
@@ -859,7 +931,7 @@ export function App() {
     setAtRemaining(nav.atRemainingGames);
     setSubView(subRef.current!.onForcedAt().view);
     playSfx('rush');
-    pushLog('🎉 AT 突入！（教材モード・強制）');
+    pushLog('🎉 AT 突入！（教材モード・強制）', 'debug');
   }, [playSfx, pushLog]);
 
   /**
@@ -872,7 +944,7 @@ export function App() {
     const kinds = new Map(machineRef.current.bonuses.map((b) => [b.id, b.kind]));
     if (!engine.lid || !engine.queue.some((id) => kinds.get(id) !== 'sb')) return;
     setEngine({ ...engine, lidReleaseIn: 4 });
-    pushLog('⚔ 放出を残り 4G に短縮（教材モード・強制）');
+    pushLog('⚔ 放出を残り 4G に短縮（教材モード・強制）', 'debug');
   }, [pushLog]);
 
   /** 強制放出ゾーン（教材モード）: 蓋を強制開放して SB 放出ゾーンの祭りを見せる */
@@ -883,7 +955,7 @@ export function App() {
     if (!engine.lid || !engine.queue.some((id) => kinds.get(id) === 'sb')) return;
     setEngine({ ...engine, lid: false, lidReleaseIn: null });
     playSfx('siren');
-    pushLog('💰 蓋を強制開放（教材モード）');
+    pushLog('💰 蓋を強制開放（教材モード）', 'debug');
   }, [playSfx, pushLog]);
 
   // 効果音の事前レンダリング（WASM 取得含む。AudioContext はまだ作らない）。
@@ -928,10 +1000,17 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // キーボード操作
+  // キーボード操作（テキスト入力・セレクト操作中は誤爆を防ぐ。3D ボタンは除外しない）
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.repeat) return;
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
+      ) {
+        return;
+      }
       if (e.code === 'Space') {
         e.preventDefault();
         pullLever();
@@ -968,461 +1047,633 @@ export function App() {
     });
   });
 
-  const statusChips: string[] = [];
+  const toggleSfx = useCallback((checked: boolean) => {
+    setSfxOn(checked);
+    sfxRef.current?.setEnabled(checked); // 自作 BGM も同じ経路なので一緒に止まる
+  }, []);
+
+  const statusChips: StatusChipItem[] = [];
   if (engine.base.type === 'bonus') {
     const run = engine.base.run;
-    statusChips.push(`${ROLE_LABEL[run.bonusId] ?? run.bonusId} 消化中 ${run.gamesPlayed}G / 獲得 ${run.totalPayout}枚`);
+    statusChips.push({
+      text: `${ROLE_LABEL[run.bonusId] ?? run.bonusId} 消化中 ${run.gamesPlayed}G / 獲得 ${run.totalPayout}枚`,
+      tone: 'bonus',
+    });
   }
-  if (engine.rt !== null) statusChips.push(`RT中 ${engine.rtGames}G`);
-  if (engine.ct !== null) statusChips.push(`CT中 ${engine.ctGames}G / 獲得${engine.ctPayout}枚`);
-  if (atRemaining !== null) statusChips.push(`AT中 残り${atRemaining}G`);
+  if (engine.rt !== null) statusChips.push({ text: `RT中 ${engine.rtGames}G`, tone: 'feature' });
+  if (engine.ct !== null) {
+    statusChips.push({ text: `CT中 ${engine.ctGames}G / 獲得${engine.ctPayout}枚`, tone: 'feature' });
+  }
+  if (atRemaining !== null) statusChips.push({ text: `AT中 残り${atRemaining}G`, tone: 'feature' });
   if (debug) {
     if (engine.queue.length > 0) {
-      statusChips.push(`内部中 ストック${engine.queue.length}個${engine.lid ? ` 蓋on(残${engine.lidReleaseIn ?? '?'}G)` : ' 放出可'}`);
+      statusChips.push({
+        text: `内部中 ストック${engine.queue.length}個${engine.lid ? ` 蓋on(残${engine.lidReleaseIn ?? '?'}G)` : ' 放出可'}`,
+        tone: 'debug',
+      });
     }
-    if (engine.mode !== null) statusChips.push(`モード: ${engine.mode}`);
-    if (atMode !== null) statusChips.push(`ATモード: ${atMode}`);
+    if (engine.mode !== null) statusChips.push({ text: `モード: ${engine.mode}`, tone: 'debug' });
+    if (atMode !== null) statusChips.push({ text: `ATモード: ${atMode}`, tone: 'debug' });
   }
 
+  const stageMood: 'idle' | 'notice' | 'bonus' | 'rush' | 'ct' | 'zone' =
+    flashOn !== null || engine.base.type === 'bonus'
+      ? 'bonus'
+      : atRemaining !== null || (subFxOn && subView.zone?.rainbow)
+        ? 'rush'
+        : engine.ct !== null
+          ? 'ct'
+          : subFxOn && subView.zone && subView.zone.level >= 2
+            ? 'zone'
+            : lampOn
+              ? 'notice'
+              : 'idle';
+
+  const activeFlags = sessionRef.current?.flags ?? lastEvent?.flags ?? [];
+  const activeTargets = sessionRef.current?.active ?? [];
+  const betKeyReady = phase === 'ready' && !betDone && !engine.pendingRebet;
+  const leverKeyReady = phase === 'ready';
+  const stopKeyReady = (reel: number) => phase === 'spinning' && armed && !reels[reel]!.stopped;
+
   return (
-    <div className={`app ${largeDisplay ? 'app-large-display' : ''}`} style={largeDisplayStyle}>
-      <div className="machine-select-row">
-        <select
-          className="machine-select"
-          value={machine.name}
-          onChange={(e) => selectMachine(e.target.value)}
-          disabled={phase !== 'ready'}
-          data-testid="machine-select"
-        >
-          {allMachines.map((m) => (
-            <option key={m.name} value={m.name}>
-              {customs.some((c) => c.name === m.name) ? `★ ${m.name}` : m.name}
-            </option>
-          ))}
-        </select>
-        {(machine.lottery.settings ?? 1) > 1 && (
+    <div className={`slot-app app ${largeDisplay ? 'app-large-display' : ''}`} style={largeDisplayStyle}>
+      <header className="slot-topbar">
+        <div className="topbar-brand">
+          <span className="brand-mark" aria-hidden>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="3" y="4" width="18" height="16" rx="3" />
+              <line x1="9" y1="4" x2="9" y2="20" />
+              <line x1="15" y1="4" x2="15" y2="20" />
+              <line x1="3" y1="12" x2="21" y2="12" opacity="0.5" />
+            </svg>
+          </span>
+          <div className="brand-text">
+            <span className="brand-title">daredemo_slot</span>
+            <span className="brand-sub">内部構造シミュレータ</span>
+          </div>
+        </div>
+
+        <div className="topbar-selectors">
           <select
-            className="setting-select"
-            value={String(settingSel)}
-            onChange={(e) => {
-              const v = e.target.value === 'random' ? ('random' as const) : Number(e.target.value);
-              setSettingSel(v);
-              applyMachine(machineRef.current, v); // 設定変更 = リセット（実機同様）
-            }}
+            className="machine-select"
+            value={machine.name}
+            onChange={(e) => selectMachine(e.target.value)}
             disabled={phase !== 'ready'}
-            data-testid="setting-select"
-            title="設定（ホール側の操作）。ランダムなら教材モードで正体を確認できる"
+            data-testid="machine-select"
+            aria-label="機種選択"
           >
-            <option value="random">設定?（ランダム）</option>
-            {Array.from({ length: machine.lottery.settings ?? 1 }, (_, i) => i + 1).map((n) => (
-              <option key={n} value={n}>
-                設定{n}
+            {allMachines.map((m) => (
+              <option key={m.name} value={m.name}>
+                {customs.some((c) => c.name === m.name) ? `★ ${m.name}` : m.name}
               </option>
             ))}
           </select>
-        )}
-        <a className="repo-link" href={REPOSITORY_URL} target="_blank" rel="noreferrer">
-          GitHub
-        </a>
-        <button
-          type="button"
-          className={`large-display-toggle ${largeDisplay ? 'large-display-toggle-active' : ''}`}
-          aria-pressed={largeDisplay}
-          data-testid="large-display-toggle"
-          onClick={() => setLargeDisplay(!largeDisplay)}
-          title={
-            largeDisplay
-              ? `表示領域 ${browserViewport.width}×${browserViewport.height} CSS px / 実描画 ${largeDisplayMetrics.physicalWidth}×${largeDisplayMetrics.physicalHeight} px / リール1コマ ${largeDisplayMetrics.cellHeight}px`
-              : 'Chromeの表示領域に合わせて、筐体を高精細に再レイアウトします'
-          }
-        >
-          {largeDisplay ? `↙ 通常表示 (${largeDisplayMetrics.scale.toFixed(1)}×)` : '⛶ 大画面'}
-        </button>
-      </div>
-
-      <div className="status-row">
-        {statusChips.length > 0 ? (
-          statusChips.map((chip) => (
-            <span key={chip} className="chip chip-active">{chip}</span>
-          ))
-        ) : (
-          <span className="chip">通常</span>
-        )}
-      </div>
-
-      <div className={`cabinet ${glUnavailable ? '' : 'cabinet-gl'}`}>
-        {flashKey > 0 && <div key={flashKey} className="bonus-flash" aria-hidden />}
-        {subFxOn && subView.cutin && (
-          <div key={subView.cutin.key} className="cutin" data-testid="cutin" aria-hidden>
-            {subView.cutin.text}
-          </div>
-        )}
-        {PANEL_IMAGE && glUnavailable && <img className="panel-art" src={PANEL_IMAGE} alt="" />}
-        <div className="lamp-row">
-          <span
-            className={`notice-lamp ${lampOn ? 'lamp-on' : ''} ${lampRainbow ? 'lamp-rainbow' : ''} ${glUnavailable ? '' : 'gl-mirrored'}`}
-            data-testid="notice-lamp"
-            title="告知ランプ"
-          />
-          {subFxOn && subView.fourth && (
-            <span
-              className="fourth-reel"
-              data-testid="fourth-reel"
-              title="第四リール（演出専用）: 図柄は成立役に正直 / 点滅はチャンス / 成立役との矛盾はボーナス確定 / ボーナス図柄停止で完全告知"
-            >
-              {subView.fourth.symbol === null ? (
-                <span className="fourth-roll" aria-hidden>
-                  {['seven_red', 'bell', 'replay', 'blank', 'seven_red', 'bell', 'replay', 'blank'].map(
-                    (s, i) => {
-                      const v = SYMBOL_VIEW[s]!;
-                      return (
-                        <span key={i} className={`fourth-cell ${v.className}`}>
-                          {v.text}
-                        </span>
-                      );
-                    },
-                  )}
-                </span>
-              ) : (
-                (() => {
-                  const v = SYMBOL_VIEW[subView.fourth.symbol] ?? { text: subView.fourth.symbol, className: '' };
-                  const img = SYMBOL_IMAGES[subView.fourth.symbol];
-                  return (
-                    <span className={`fourth-cell ${v.className} ${subView.fourth.flash ? 'fourth-flash' : ''}`}>
-                      {img ? <img className="cell-img" src={img} alt={v.text} /> : v.text}
-                    </span>
-                  );
-                })()
-              )}
-            </span>
-          )}
-          {subFxOn && subView.stage && (
-            <span className="stage-badge" data-testid="stage-badge">
-              {subView.stage.label}
-            </span>
-          )}
-        </div>
-        {subFxOn && subView.zone && (
-          <div
-            className={`zone-banner zone-l${subView.zone.level} ${subView.zone.rainbow ? 'zone-rainbow' : ''}`}
-            data-testid="zone-banner"
-          >
-            {subView.zone.label}
-          </div>
-        )}
-        {subFxOn && subView.battle && (
-          <div className="battle-banner" data-testid="battle-banner">
-            {subView.battle.label}
-          </div>
-        )}
-        {navDisplay && (
-          <div className="nav-banner" data-testid="nav-banner">
-            ナビ: 🦁 {['左', '中', '右'][navDisplay.correctFirst]}から狩れ！
-          </div>
-        )}
-        {/* 筐体。WebGL が使えるときは立体で描き、下の DOM（ランプ・ボタン・カウンター）は
-            操作の受け口と読み上げ用に透明のまま重ねる。使えないときは DOM をそのまま見せる */}
-        <div
-          className="cabinet-crop"
-          style={{ '--cab-view-w': VIEW_W, '--cab-view-h': VIEW_H, '--cab-play-h': PLAY_H } as CSSProperties}
-        >
-        <div
-          className={`cabinet-stage ${glUnavailable ? 'cabinet-stage-flat' : 'cabinet-stage-gl'}`}
-          ref={stageRef}
-        >
-        {machine.strips.map((strip, reel) => (
-          <ReelDriver
-            key={reel}
-            view={cabinetView}
-            reel={reel}
-            frames={strip.length}
-            top={reels[reel]!.top}
-            motion={reels[reel]!.motion}
-            lamps={reelLamps[reel] ?? LAMPS_ALL_ON}
-          />
-        ))}
-        {glUnavailable && (
-          <div className="reels">
-            {machine.strips.map((strip, reel) => (
-              <div key={reel} className="reel">
-                <div className="reel-fallback" aria-hidden="true">
-                  {[2, 1, 0].map((row) => {
-                    const symbol = strip[(reels[reel]!.top + row) % strip.length]!;
-                    return (
-                      <span key={row} className={`reel-fallback-cell ${SYMBOL_VIEW[symbol]?.className ?? ''}`}>
-                        {SYMBOL_VIEW[symbol]?.text ?? symbol}
-                      </span>
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* 状態ランプ: 投入 → BET → スタート点滅 → 回転中は消灯（cabinet-fx.statusLamps） */}
-        <div className="status-lamps" data-testid="status-lamps" aria-hidden>
-          <span className={`status-lamp ${cabinetLamps.insert ? 'status-lamp-blink' : ''}`}>INSERT</span>
-          <span className="status-lamp-group">
-            {[1, 2, 3].map((n) => (
-              <span key={n} className={`status-lamp status-lamp-bet ${n <= cabinetLamps.betCount ? 'status-lamp-lit' : ''}`}>
-                {n}
-              </span>
-            ))}
-            <span className="status-lamp-caption">BET</span>
-          </span>
-          <span className={`status-lamp ${cabinetLamps.replay ? 'status-lamp-lit' : ''}`}>REPLAY</span>
-          <span className={`status-lamp ${cabinetLamps.start ? 'status-lamp-blink' : ''}`}>START</span>
-          <span className={`status-lamp ${cabinetLamps.wait ? 'status-lamp-lit' : ''}`}>WAIT</span>
-        </div>
-
-        <div className="controls">
-          <button
-            className="bet-btn"
-            ref={anchorRef('bet')}
-            onClick={pressBet}
-            disabled={phase !== 'ready' || betDone || engine.pendingRebet}
-            data-testid="bet"
-            title={engine.pendingRebet ? '再遊技（自動ベット）' : 'MAX BET'}
-          >
-            {betDone ? 'BET済' : engine.pendingRebet ? '再遊技' : 'BET (B)'}
-          </button>
-          <button
-            className="lever"
-            ref={anchorRef('lever')}
-            onClick={pullLever}
-            disabled={phase !== 'ready'}
-            data-testid="lever"
-          >
-            {phase === 'waiting' ? 'ウエイト中…' : 'レバー (Space)'}
-          </button>
-          {[0, 1, 2].map((reel) => (
-            <button
-              key={reel}
-              className="stop-btn"
-              ref={anchorRef(`stop${reel}` as ControlId)}
-              onClick={() => stopReel(reel)}
-              disabled={phase !== 'spinning' || !armed || reels[reel]!.stopped}
-              data-testid={`stop-${reel}`}
-            >
-              {['左 (J)', '中 (K)', '右 (L)'][reel]}
-            </button>
-          ))}
-        </div>
-
-        <div className="counter-row">
-          <div className="counter">
-            <span className="counter-label">CREDIT</span>
-            <span className="counter-value" data-testid="credit">{credit}</span>
-          </div>
-          <div className="counter">
-            <span className="counter-label">WIN</span>
-            <span className="counter-value win-value" data-testid="win">{winShown}</span>
-          </div>
-        </div>
-        </div>
-        </div>
-
-        {lastEvent && lastEvent.wins.length > 0 && (
-          <div className="win-banner">{lastEvent.wins.map((w) => ROLE_LABEL[w] ?? w).join(' / ')}</div>
-        )}
-      </div>
-
-      <div className="log">
-        {log.map((line, i) => (
-          <div key={`${i}-${line}`} className="log-line">{line}</div>
-        ))}
-      </div>
-
-      {/* ツールタブ: 遊ぶ場所（上の筐体）は常時表示、道具は役割別に分ける。
-          切り替えは hidden で行い、アンマウントしない（実測結果や再生状態を保つ） */}
-      <div className="tab-bar" role="tablist">
-        {TABS.map((t) => (
-          <button
-            key={t.id}
-            role="tab"
-            aria-selected={tab === t.id}
-            className={`tab-btn ${tab === t.id ? 'tab-btn-active' : ''}`}
-            onClick={() => selectTab(t.id)}
-            data-testid={`tab-${t.id}`}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
-
-      <div className="tab-content" hidden={tab !== 'play'}>
-        <div className="force-row">
-          <label htmlFor="notice-select">告知演出:</label>
-          <select
-            id="notice-select"
-            value={noticeMode}
-            onChange={(e) => setNoticeMode(e.target.value as typeof noticeMode)}
-          >
-            <option value="none">なし（出目から自力で察知）</option>
-            <option value="flag">完全告知（ボーナス成立で点灯）</option>
-            <option value="release">放出告知（揃えられる状態で点灯）</option>
-          </select>
-          <label className="debug-inline">
-            <input
-              type="checkbox"
-              checked={subFxOn}
-              onChange={(e) => setSubFxOn(e.target.checked)}
-              data-testid="subfx-toggle"
-            />
-            サブ基板演出（示唆・煽り）
-          </label>
-          <label className="debug-inline">
-            <input type="checkbox" checked={debug} onChange={(e) => setDebug(e.target.checked)} />
-            成立フラグを見る（ネタバレ・教材モード）
-          </label>
-        </div>
-        {debug && (
-          <div className="force-row">
-            <label htmlFor="force-select">強制フラグ:</label>
+          {(machine.lottery.settings ?? 1) > 1 && (
             <select
-              id="force-select"
-              value={forceSel}
-              onChange={(e) => setForceSel(e.target.value)}
-              data-testid="force-select"
+              className="setting-select"
+              value={String(settingSel)}
+              onChange={(e) => {
+                const v = e.target.value === 'random' ? ('random' as const) : Number(e.target.value);
+                setSettingSel(v);
+                applyMachine(machineRef.current, v); // 設定変更 = リセット（実機同様）
+              }}
+              disabled={phase !== 'ready'}
+              data-testid="setting-select"
+              aria-label="設定"
+              title="設定（ホール側の操作）。ランダムなら教材モードで正体を確認できる"
             >
-              <option value="">なし（通常抽選）</option>
-              <option value={FORCE_PURE_MISS}>純ハズレ</option>
-              {machine.lottery.base.map((entry) => {
-                const value = entry.roles.join('+');
-                return (
-                  <option key={value} value={value}>
-                    {entry.roles.map((r) => ROLE_LABEL[r] ?? r).join(' + ')}
-                  </option>
-                );
-              })}
-            </select>
-            {forceSel !== '' && <span className="force-armed">次のレバーONで適用</span>}
-          </div>
-        )}
-        {debug && machine.bonuses.length > 0 && (
-          <div className="force-row">
-            <label htmlFor="instant-select">即入賞:</label>
-            <select
-              id="instant-select"
-              value={instantSel}
-              onChange={(e) => setInstantSel(e.target.value)}
-              data-testid="instant-select"
-            >
-              {machine.bonuses.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {ROLE_LABEL[b.id] ?? b.id}
+              <option value="random">設定?（ランダム）</option>
+              {Array.from({ length: machine.lottery.settings ?? 1 }, (_, i) => i + 1).map((n) => (
+                <option key={n} value={n}>
+                  設定{n}
                 </option>
               ))}
             </select>
-            <button
-              className="form-mini-btn"
-              onClick={() => instantWin(instantSel)}
-              disabled={phase !== 'ready' || instantSel === ''}
-              data-testid="instant-win"
-              title="対象ボーナスを強制成立させ、完全打ちで目押しを省略して 1 ゲームで揃える"
-            >
-              ⚡ 揃える（目押し省略）
-            </button>
-            {machine.nav && (
-              <button
-                className="form-mini-btn"
-                onClick={forceAt}
-                disabled={phase !== 'ready' || atRemaining !== null}
-                data-testid="force-at"
-                title="AT を抽選を経ずに強制作動させる（サブ基板だけの操作。メインの抽選・出目には無関係）"
-              >
-                🎉 AT 突入（強制）
-              </button>
-            )}
-            {subView.kind === 'battle' && (
-              <button
-                className="form-mini-btn"
-                onClick={forceBattle}
-                disabled={phase !== 'ready' || !engine.lid || !pendingBonus}
-                data-testid="force-battle"
-                title="蓋の解除を残り 4G に書き換え、対決 → 高確率（赤）→ 放出勝利の流れを見せる。内部にストックが必要（強制フラグで成立させてから）"
-              >
-                ⚔ 対決発生（強制）
-              </button>
-            )}
-            {subView.kind === 'sbzone' && (
-              <button
-                className="form-mini-btn"
-                onClick={forceSbZone}
-                disabled={
-                  phase !== 'ready' || !engine.lid || !engine.queue.some((id) => bonusKinds.get(id) === 'sb')
-                }
-                data-testid="force-sbzone"
-                title="蓋を強制開放して SB 放出ゾーンへ。SB のストックが必要（強制フラグで成立させてから）"
-              >
-                💰 放出ゾーン（強制）
-              </button>
-            )}
-          </div>
-        )}
-        <GuidePanel key={`guide-${machine.name}`} machine={machine} />
-        {debug && (
-          <pre className="debug-panel" data-testid="debug">
-            {JSON.stringify(
-              {
-                成立フラグ: sessionRef.current?.flags ?? lastEvent?.flags ?? [],
-                制御対象: sessionRef.current?.active ?? [],
-                エンジン状態: engine,
-              },
-              null,
-              2,
-            )}
-          </pre>
-        )}
-      </div>
+          )}
+        </div>
 
-      <div className="tab-content" hidden={tab !== 'sound'}>
-        <div className="force-row">
-          <label>
-            <input
-              type="checkbox"
-              checked={sfxOn}
-              onChange={(e) => {
-                setSfxOn(e.target.checked);
-                sfxRef.current?.setEnabled(e.target.checked); // 自作 BGM も同じ経路なので一緒に止まる
-              }}
-              data-testid="sfx-toggle"
-            />
-            音（効果音 OPLL / BGM）
-          </label>
-          <span className="panel-note">
-            ベット/レバー等の音色変更は「効果音作成」パネルで（レシピ・音色を選んで契機に割り当て）
-          </span>
-          <a className="panel-note" href="bgm.html" target="_blank" rel="noreferrer">
-            作曲スタジオ（単独ページ）を開く ↗
+        <div className="topbar-actions">
+          <button
+            type="button"
+            className={`topbar-btn ${sfxOn ? 'is-active' : 'is-muted'}`}
+            aria-pressed={sfxOn}
+            onClick={() => toggleSfx(!sfxOn)}
+            data-testid="header-sfx-toggle"
+            title={sfxOn ? '効果音・BGM をミュート' : '効果音・BGM をオン'}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              {sfxOn ? (
+                <>
+                  <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+                  <path d="M18.8 5.2a9.5 9.5 0 0 1 0 13.6" />
+                </>
+              ) : (
+                <>
+                  <line x1="22" y1="9" x2="16" y2="15" />
+                  <line x1="16" y1="9" x2="22" y2="15" />
+                </>
+              )}
+            </svg>
+            <span className="topbar-btn-label">{sfxOn ? '音 ON' : '音 OFF'}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`large-display-toggle ${largeDisplay ? 'large-display-toggle-active' : ''}`}
+            aria-pressed={largeDisplay}
+            data-testid="large-display-toggle"
+            onClick={() => setLargeDisplay(!largeDisplay)}
+            title={
+              largeDisplay
+                ? `表示領域 ${browserViewport.width}×${browserViewport.height} CSS px / 実描画 ${largeDisplayMetrics.physicalWidth}×${largeDisplayMetrics.physicalHeight} px / リール1コマ ${largeDisplayMetrics.cellHeight}px`
+                : '表示領域に合わせて筐体を大きくシアター表示します'
+            }
+          >
+            {largeDisplay ? `↙ 通常 (${largeDisplayMetrics.scale.toFixed(1)}×)` : '⛶ 大画面'}
+          </button>
+
+          <a className="topbar-btn" href="bgm.html" target="_blank" rel="noreferrer" title="作曲スタジオを別タブで開く">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+              <path d="M9 18V5l12-2v13" />
+              <circle cx="6" cy="18" r="3" />
+              <circle cx="18" cy="16" r="3" />
+            </svg>
+            <span className="topbar-btn-label">作曲スタジオ</span>
+          </a>
+
+          <a className="topbar-btn" href={REPOSITORY_URL} target="_blank" rel="noreferrer" title="GitHub リポジトリ">
+            <span className="topbar-btn-label">GitHub</span>
           </a>
         </div>
-        <SoundTestPanel player={sfxRef.current!} />
-        <BgmAssignPanel player={sfxRef.current!} />
-        <SfxDesignerPanel player={sfxRef.current!} />
-        <p className="panel-note credit-note">
-          音源コア:{' '}
-          <a href="https://github.com/digital-sound-antiques/emu2413" target="_blank" rel="noreferrer">
-            emu2413
-          </a>{' '}
-          © Mitsutaka Okazaki（MIT License）— YM2413（OPLL）互換実装。2A03 BGM は NES APU 公開仕様に基づく内蔵実装です
-        </p>
-      </div>
+      </header>
 
-      <div className="tab-content" hidden={tab !== 'build'}>
-        <EditorPanel
-          key={`edit-${machine.name}`}
-          machine={machine}
-          onSave={saveCustom}
-          defaultTier={customs.length === 0 ? 'easy' : 'normal'}
-        />
-      </div>
+      <div className="slot-workspace">
+        <section className="stage-pane" data-mood={stageMood}>
+          <DataLampBar stats={playStats} statusChips={statusChips} />
 
-      <div className="tab-content" hidden={tab !== 'lab'}>
-        <SpecPanel key={`spec-${machine.name}`} machine={machine} />
-        <LayoutPanel key={`layout-${machine.name}`} machine={machine} />
-        <CompliancePanel key={`comp-${machine.name}`} machine={machine} />
+          <div className={`cabinet stage-cabinet-wrap ${glUnavailable ? '' : 'cabinet-gl'}`}>
+            {flashKey > 0 && <div key={flashKey} className="bonus-flash" aria-hidden />}
+            {subFxOn && subView.cutin && (
+              <div key={subView.cutin.key} className="cutin" data-testid="cutin" aria-hidden>
+                {subView.cutin.text}
+              </div>
+            )}
+
+            <div className="stage-hud-corner">
+              <span
+                className={`notice-lamp ${lampOn ? 'lamp-on' : ''} ${lampRainbow ? 'lamp-rainbow' : ''} ${glUnavailable ? '' : 'gl-mirrored'}`}
+                data-testid="notice-lamp"
+                title="告知ランプ"
+              />
+              {subFxOn && subView.fourth && (
+                <span
+                  className="fourth-reel"
+                  data-testid="fourth-reel"
+                  title="第四リール（演出専用）: 図柄は成立役に正直 / 点滅はチャンス / 成立役との矛盾はボーナス確定 / ボーナス図柄停止で完全告知"
+                >
+                  {subView.fourth.symbol === null ? (
+                    <span className="fourth-roll" aria-hidden>
+                      {['seven_red', 'bell', 'replay', 'blank', 'seven_red', 'bell', 'replay', 'blank'].map(
+                        (s, i) => {
+                          const v = SYMBOL_VIEW[s]!;
+                          return (
+                            <span key={i} className={`fourth-cell ${v.className}`}>
+                              {v.text}
+                            </span>
+                          );
+                        },
+                      )}
+                    </span>
+                  ) : (
+                    (() => {
+                      const v = SYMBOL_VIEW[subView.fourth.symbol] ?? { text: subView.fourth.symbol, className: '' };
+                      const img = SYMBOL_IMAGES[subView.fourth.symbol];
+                      return (
+                        <span className={`fourth-cell ${v.className} ${subView.fourth.flash ? 'fourth-flash' : ''}`}>
+                          {img ? <img className="cell-img" src={img} alt={v.text} /> : v.text}
+                        </span>
+                      );
+                    })()
+                  )}
+                </span>
+              )}
+              {subFxOn && subView.stage && (
+                <span className="stage-badge" data-stage={subView.stage.id} data-testid="stage-badge">
+                  {subView.stage.label}
+                </span>
+              )}
+            </div>
+
+            <div className="stage-hud-banners">
+              {subFxOn && subView.zone && (
+                <div
+                  className={`zone-banner zone-l${subView.zone.level} ${subView.zone.rainbow ? 'zone-rainbow' : ''}`}
+                  data-testid="zone-banner"
+                >
+                  {subView.zone.label}
+                </div>
+              )}
+              {subFxOn && subView.battle && (
+                <div className="battle-banner" data-testid="battle-banner">
+                  {subView.battle.label}
+                </div>
+              )}
+              {navDisplay && (
+                <div className="nav-banner" data-testid="nav-banner">
+                  ナビ: 🦁 {['左', '中', '右'][navDisplay.correctFirst]}から狩れ！
+                </div>
+              )}
+            </div>
+
+            {/* 筐体。WebGL が使えるときは立体で描き、下の DOM（ランプ・ボタン・カウンター）は
+                操作の受け口と読み上げ用に透明のまま重ねる。使えないときは DOM をそのまま見せる */}
+            <div
+              className="cabinet-crop"
+              style={{ '--cab-view-w': VIEW_W, '--cab-view-h': VIEW_H, '--cab-play-h': PLAY_H } as CSSProperties}
+            >
+              <div
+                className={`cabinet-stage ${glUnavailable ? 'cabinet-stage-flat' : 'cabinet-stage-gl'}`}
+                ref={stageRef}
+              >
+                {PANEL_IMAGE && glUnavailable && <img className="panel-art" src={PANEL_IMAGE} alt="" />}
+                {machine.strips.map((strip, reel) => (
+                  <ReelDriver
+                    key={reel}
+                    view={cabinetView}
+                    reel={reel}
+                    frames={strip.length}
+                    top={reels[reel]!.top}
+                    motion={reels[reel]!.motion}
+                    lamps={reelLamps[reel] ?? LAMPS_ALL_ON}
+                  />
+                ))}
+                {glUnavailable && (
+                  <div className="reels">
+                    {machine.strips.map((strip, reel) => (
+                      <div key={reel} className="reel">
+                        <div className="reel-fallback" aria-hidden="true">
+                          {[2, 1, 0].map((row) => {
+                            const symbol = strip[(reels[reel]!.top + row) % strip.length]!;
+                            return (
+                              <span key={row} className={`reel-fallback-cell ${SYMBOL_VIEW[symbol]?.className ?? ''}`}>
+                                {SYMBOL_VIEW[symbol]?.text ?? symbol}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* 状態ランプ: 投入 → BET → スタート点滅 → 回転中は消灯（cabinet-fx.statusLamps） */}
+                <div className="status-lamps" data-testid="status-lamps" aria-hidden>
+                  <span className={`status-lamp ${cabinetLamps.insert ? 'status-lamp-blink' : ''}`}>INSERT</span>
+                  <span className="status-lamp-group">
+                    {[1, 2, 3].map((n) => (
+                      <span key={n} className={`status-lamp status-lamp-bet ${n <= cabinetLamps.betCount ? 'status-lamp-lit' : ''}`}>
+                        {n}
+                      </span>
+                    ))}
+                    <span className="status-lamp-caption">BET</span>
+                  </span>
+                  <span className={`status-lamp ${cabinetLamps.replay ? 'status-lamp-lit' : ''}`}>REPLAY</span>
+                  <span className={`status-lamp ${cabinetLamps.start ? 'status-lamp-blink' : ''}`}>START</span>
+                  <span className={`status-lamp ${cabinetLamps.wait ? 'status-lamp-lit' : ''}`}>WAIT</span>
+                </div>
+
+                <div className="controls">
+                  <button
+                    className="bet-btn"
+                    ref={anchorRef('bet')}
+                    onClick={pressBet}
+                    disabled={phase !== 'ready' || betDone || engine.pendingRebet}
+                    data-testid="bet"
+                    title={engine.pendingRebet ? '再遊技（自動ベット）' : 'MAX BET'}
+                  >
+                    {betDone ? 'BET済' : engine.pendingRebet ? '再遊技' : 'BET (B)'}
+                  </button>
+                  <button
+                    className="lever"
+                    ref={anchorRef('lever')}
+                    onClick={pullLever}
+                    disabled={phase !== 'ready'}
+                    data-testid="lever"
+                  >
+                    {phase === 'waiting' ? 'ウエイト中…' : 'レバー (Space)'}
+                  </button>
+                  {[0, 1, 2].map((reel) => (
+                    <button
+                      key={reel}
+                      className="stop-btn"
+                      ref={anchorRef(`stop${reel}` as ControlId)}
+                      onClick={() => stopReel(reel)}
+                      disabled={phase !== 'spinning' || !armed || reels[reel]!.stopped}
+                      data-testid={`stop-${reel}`}
+                    >
+                      {['左 (J)', '中 (K)', '右 (L)'][reel]}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="counter-row">
+                  <div className="counter">
+                    <span className="counter-label">CREDIT</span>
+                    <span className="counter-value" data-testid="credit">{credit}</span>
+                  </div>
+                  <div className="counter">
+                    <span className="counter-label">WIN</span>
+                    <span className="counter-value win-value" data-testid="win">{winShown}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {lastEvent && lastEvent.wins.length > 0 && (
+              <div className="stage-hud-win">
+                <div className="win-banner">{lastEvent.wins.map((w) => ROLE_LABEL[w] ?? w).join(' / ')}</div>
+              </div>
+            )}
+          </div>
+
+          <div className="key-bar" aria-label="キーボード操作ガイド">
+            <span className={`key-chip ${betKeyReady ? 'key-amber' : ''}`}>
+              <kbd>B</kbd> {engine.pendingRebet ? '再遊技' : betDone ? 'BET済' : 'BET'}
+            </span>
+            <span className={`key-chip ${phase === 'waiting' ? 'key-wait' : leverKeyReady ? 'key-amber' : ''}`}>
+              <kbd>Space</kbd> {phase === 'waiting' ? 'ウエイト中' : 'レバー'}
+            </span>
+            {(['J', 'K', 'L'] as const).map((k, reel) => (
+              <span key={k} className={`key-chip ${stopKeyReady(reel) ? 'key-blue' : ''}`}>
+                <kbd>{k}</kbd> {['左', '中', '右'][reel]}
+              </span>
+            ))}
+          </div>
+        </section>
+
+        <aside className="dock-pane">
+          {/* ツールタブ: 遊ぶ場所（左ステージ）は常時表示、道具は役割別に分ける。
+              切り替えは hidden で行い、アンマウントしない（実測結果や再生状態を保つ） */}
+          <div className="dock-tabs" role="tablist">
+            {TABS.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={tab === t.id}
+                className={`dock-tab-btn ${tab === t.id ? 'is-active' : ''}`}
+                onClick={() => selectTab(t.id)}
+                data-testid={`tab-${t.id}`}
+              >
+                <TabIcon id={t.id} />
+                <span>{t.label}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="dock-scroll">
+            <div className="tab-content" hidden={tab !== 'play'}>
+              <SlumpCard stats={playStats} />
+
+              <section className="dock-card log-card" aria-label="遊技ログ">
+                <div className="dock-card-head">
+                  <h2 className="dock-card-title">遊技ログ</h2>
+                </div>
+                <div className="log">
+                  {log.length === 0 ? (
+                    <p className="log-empty">まだイベントはありません</p>
+                  ) : (
+                    log.map((entry) => (
+                      <div key={entry.id} className={`log-line log-${entry.tone}`}>
+                        <span className="log-game">{entry.game}G</span>
+                        <span>{entry.text}</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+
+              <section className="dock-card" aria-label="演出と教材設定">
+                <div className="dock-card-head">
+                  <h2 className="dock-card-title">演出・教材コントロール</h2>
+                </div>
+                <div className="control-field">
+                  <label htmlFor="notice-select">告知演出</label>
+                  <select
+                    id="notice-select"
+                    value={noticeMode}
+                    onChange={(e) => setNoticeMode(e.target.value as typeof noticeMode)}
+                  >
+                    <option value="none">なし（出目から自力で察知）</option>
+                    <option value="flag">完全告知（ボーナス成立で点灯）</option>
+                    <option value="release">放出告知（揃えられる状態で点灯）</option>
+                  </select>
+                </div>
+                <div className="toggle-list">
+                  <label className="toggle-switch">
+                    <span>サブ基板演出（示唆・煽り）</span>
+                    <input
+                      type="checkbox"
+                      checked={subFxOn}
+                      onChange={(e) => setSubFxOn(e.target.checked)}
+                      data-testid="subfx-toggle"
+                    />
+                  </label>
+                  <label className="toggle-switch">
+                    <span>成立フラグを見る（教材モード）</span>
+                    <input type="checkbox" checked={debug} onChange={(e) => setDebug(e.target.checked)} />
+                  </label>
+                </div>
+
+                {debug && (
+                  <div className="debug-box">
+                    <div className="force-row">
+                      <label htmlFor="force-select">強制フラグ:</label>
+                      <select
+                        id="force-select"
+                        value={forceSel}
+                        onChange={(e) => setForceSel(e.target.value)}
+                        data-testid="force-select"
+                      >
+                        <option value="">なし（通常抽選）</option>
+                        <option value={FORCE_PURE_MISS}>純ハズレ</option>
+                        {machine.lottery.base.map((entry) => {
+                          const value = entry.roles.join('+');
+                          return (
+                            <option key={value} value={value}>
+                              {entry.roles.map((r) => ROLE_LABEL[r] ?? r).join(' + ')}
+                            </option>
+                          );
+                        })}
+                      </select>
+                      {forceSel !== '' && <span className="force-armed">次のレバーONで適用</span>}
+                    </div>
+
+                    {machine.bonuses.length > 0 && (
+                      <div className="force-row">
+                        <label htmlFor="instant-select">即入賞:</label>
+                        <select
+                          id="instant-select"
+                          value={instantSel}
+                          onChange={(e) => setInstantSel(e.target.value)}
+                          data-testid="instant-select"
+                        >
+                          {machine.bonuses.map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {ROLE_LABEL[b.id] ?? b.id}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          className="form-mini-btn"
+                          onClick={() => instantWin(instantSel)}
+                          disabled={phase !== 'ready' || instantSel === ''}
+                          data-testid="instant-win"
+                          title="対象ボーナスを強制成立させ、完全打ちで目押しを省略して 1 ゲームで揃える"
+                        >
+                          ⚡ 揃える（目押し省略）
+                        </button>
+                        {machine.nav && (
+                          <button
+                            className="form-mini-btn"
+                            onClick={forceAt}
+                            disabled={phase !== 'ready' || atRemaining !== null}
+                            data-testid="force-at"
+                            title="AT を抽選を経ずに強制作動させる（サブ基板だけの操作。メインの抽選・出目には無関係）"
+                          >
+                            🎉 AT 突入（強制）
+                          </button>
+                        )}
+                        {subView.kind === 'battle' && (
+                          <button
+                            className="form-mini-btn"
+                            onClick={forceBattle}
+                            disabled={phase !== 'ready' || !engine.lid || !pendingBonus}
+                            data-testid="force-battle"
+                            title="蓋の解除を残り 4G に書き換え、対決 → 高確率（赤）→ 放出勝利の流れを見せる。内部にストックが必要（強制フラグで成立させてから）"
+                          >
+                            ⚔ 対決発生（強制）
+                          </button>
+                        )}
+                        {subView.kind === 'sbzone' && (
+                          <button
+                            className="form-mini-btn"
+                            onClick={forceSbZone}
+                            disabled={
+                              phase !== 'ready' || !engine.lid || !engine.queue.some((id) => bonusKinds.get(id) === 'sb')
+                            }
+                            data-testid="force-sbzone"
+                            title="蓋を強制開放して SB 放出ゾーンへ。SB のストックが必要（強制フラグで成立させてから）"
+                          >
+                            💰 放出ゾーン（強制）
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="debug-summary-grid">
+                      <div className="debug-stat">
+                        <span className="debug-stat-label">成立フラグ</span>
+                        <span className="debug-stat-value">
+                          {activeFlags.length > 0 ? activeFlags.join(' + ') : 'ハズレ'}
+                        </span>
+                      </div>
+                      <div className="debug-stat">
+                        <span className="debug-stat-label">制御対象</span>
+                        <span className="debug-stat-value">
+                          {activeTargets.length > 0 ? activeTargets.join(' + ') : 'なし'}
+                        </span>
+                      </div>
+                      <div className="debug-stat">
+                        <span className="debug-stat-label">ストック / 蓋</span>
+                        <span className="debug-stat-value">
+                          {engine.queue.length}個 / {engine.lid ? `ON (${engine.lidReleaseIn ?? '?'}G)` : 'OFF'}
+                        </span>
+                      </div>
+                      <div className="debug-stat">
+                        <span className="debug-stat-label">内部モード / 設定</span>
+                        <span className="debug-stat-value">
+                          {engine.mode ?? '通常'} / 設定{engine.setting}
+                        </span>
+                      </div>
+                    </div>
+
+                    <details className="debug-json-details" open>
+                      <summary>エンジン状態 JSON</summary>
+                      <pre className="debug-panel" data-testid="debug">
+                        {JSON.stringify(
+                          {
+                            成立フラグ: activeFlags,
+                            制御対象: activeTargets,
+                            エンジン状態: engine,
+                          },
+                          null,
+                          2,
+                        )}
+                      </pre>
+                    </details>
+                  </div>
+                )}
+              </section>
+
+              <GuidePanel key={`guide-${machine.name}`} machine={machine} />
+            </div>
+
+            <div className="tab-content" hidden={tab !== 'sound'}>
+              <section className="studio-cta">
+                <div className="studio-cta-copy">
+                  <strong>作曲スタジオ（単独ページ）</strong>
+                  <span>タイムライン中心の作曲ワークスペースでオリジナル BGM を作成できます。</span>
+                </div>
+                <a className="studio-cta-link" href="bgm.html" target="_blank" rel="noreferrer">
+                  開く ↗
+                </a>
+              </section>
+
+              <section className="dock-card">
+                <label className="toggle-switch">
+                  <span>音（効果音 OPLL / BGM）</span>
+                  <input
+                    type="checkbox"
+                    checked={sfxOn}
+                    onChange={(e) => toggleSfx(e.target.checked)}
+                    data-testid="sfx-toggle"
+                  />
+                </label>
+                <span className="panel-note">
+                  ベット/レバー等の音色変更は「効果音作成」パネルで（レシピ・音色を選んで契機に割り当て）
+                </span>
+              </section>
+
+              <SoundTestPanel player={sfxRef.current!} />
+              <BgmAssignPanel player={sfxRef.current!} />
+              <SfxDesignerPanel player={sfxRef.current!} />
+              <p className="panel-note credit-note">
+                音源コア:{' '}
+                <a href="https://github.com/digital-sound-antiques/emu2413" target="_blank" rel="noreferrer">
+                  emu2413
+                </a>{' '}
+                © Mitsutaka Okazaki（MIT License）— YM2413（OPLL）互換実装。2A03 BGM は NES APU 公開仕様に基づく内蔵実装です
+              </p>
+            </div>
+
+            <div className="tab-content" hidden={tab !== 'build'}>
+              <EditorPanel
+                key={`edit-${machine.name}`}
+                machine={machine}
+                onSave={saveCustom}
+                defaultTier={customs.length === 0 ? 'easy' : 'normal'}
+              />
+            </div>
+
+            <div className="tab-content" hidden={tab !== 'lab'}>
+              <SpecPanel key={`spec-${machine.name}`} machine={machine} />
+              <LayoutPanel key={`layout-${machine.name}`} machine={machine} />
+              <CompliancePanel key={`comp-${machine.name}`} machine={machine} />
+            </div>
+          </div>
+        </aside>
       </div>
     </div>
   );
