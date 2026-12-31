@@ -751,6 +751,87 @@ body:has(.slot-app) {
   }
 }
 
+/* 下部操作フッター（複数規定数バー + キーバー / モバイルデッキを重ならずに縦積み） */
+.stage-controls-footer {
+  position: relative;
+  z-index: 10;
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.slot-app .bet-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 0;
+  padding: 7px 12px;
+  background: rgba(13, 16, 25, 0.96);
+  border-top: 1px solid var(--sp-border);
+}
+
+.slot-app .bet-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--sp-border-strong);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--sp-text-sub);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.slot-app .bet-mode-btn kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-family: var(--sp-mono);
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(0, 0, 0, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: var(--sp-text-sub);
+}
+
+.slot-app .bet-mode-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--sp-text);
+}
+
+.slot-app .bet-mode-btn.bet-mode-btn-active {
+  background: linear-gradient(180deg, #ffca52, #e69512);
+  border-color: #ffe29a;
+  color: #171206;
+  box-shadow: 0 0 12px rgba(245, 180, 48, 0.42);
+}
+
+.slot-app .bet-mode-btn.bet-mode-btn-active kbd {
+  background: rgba(23, 18, 6, 0.22);
+  border-color: rgba(23, 18, 6, 0.35);
+  color: #171206;
+}
+
+.slot-app .bet-mode-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 /* 下部キーボード操作ガイドバー */
 .key-bar {
   position: relative;
@@ -894,7 +975,8 @@ body:has(.slot-app) {
   box-shadow: 0 4px 14px rgba(220, 38, 38, 0.35);
 }
 
-.slot-app .cabinet-stage-flat .bet-btn {
+.slot-app .cabinet-stage-flat .bet-btn,
+.slot-app .cabinet-stage-flat .one-bet-btn {
   background: linear-gradient(180deg, #fbbf24, #d97706);
   border: 1px solid #fde68a;
   color: #1e1605;
@@ -1822,6 +1904,10 @@ body:has(.slot-app) {
     height: 100%;
   }
 
+  .slot-app:not(.app-large-display) .stage-pane.has-bet-modes .cabinet-crop {
+    height: clamp(314px, calc(100dvh - 274px), 754px);
+  }
+
   .dock-pane {
     border-left: none;
     border-top: 1px solid var(--sp-border);
@@ -1838,13 +1924,32 @@ body:has(.slot-app) {
     display: none;
   }
 
+  .stage-controls-footer {
+    position: sticky;
+    bottom: 0;
+    z-index: 25;
+  }
+
+  .slot-app .bet-mode-bar {
+    padding: 6px 10px;
+    background: linear-gradient(180deg, rgba(20, 23, 34, 0.96), rgba(14, 16, 24, 0.98));
+  }
+
+  .slot-app .bet-mode-btn {
+    flex: 1 1 0;
+    max-width: 180px;
+    min-height: 36px;
+    font-size: 13px;
+  }
+
+  .slot-app .bet-mode-btn kbd {
+    display: none;
+  }
+
   .mobile-play-deck {
     display: flex;
     align-items: center;
     gap: 7px;
-    position: sticky;
-    bottom: 0;
-    z-index: 25;
     flex: 0 0 auto;
     padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
     background: linear-gradient(180deg, rgba(20, 23, 34, 0.96), rgba(9, 11, 16, 0.99));
@@ -2043,6 +2148,10 @@ body:has(.slot-app) {
 
   .slot-app:not(.app-large-display) .cabinet-crop {
     height: clamp(260px, calc(100dvh - 233px), 760px);
+  }
+
+  .slot-app:not(.app-large-display) .stage-pane.has-bet-modes .cabinet-crop {
+    height: clamp(214px, calc(100dvh - 282px), 714px);
   }
 
   .slot-app.app-large-display .cabinet-crop {

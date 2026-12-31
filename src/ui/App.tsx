@@ -686,9 +686,9 @@ export function App() {
     [applyMachine],
   );
 
-  const lastPointerFireRef = useRef<Partial<Record<ControlId, number>>>({});
+  const lastPointerFireRef = useRef<Partial<Record<string, number>>>({});
   const bindInstantControl = useCallback(
-    (id: ControlId, action: () => void, hapticMs = 8) => ({
+    (id: string, action: () => void, hapticMs = 8) => ({
       onPointerDown: (e: ReactPointerEvent<HTMLButtonElement>) => {
         if (!e.isPrimary || e.button !== 0 || e.currentTarget.disabled) return;
         lastPointerFireRef.current[id] = performance.now();
@@ -709,12 +709,14 @@ export function App() {
     [],
   );
 
-  /** MAX BET（演出）。ベット音「ミ」を鳴らして BET 済み表示にする */
+  /** BET（演出）。現在選択中の規定数で BET 済み表示にする */
   const pressBet = useCallback(() => {
     if (phaseRef.current !== 'ready' || betDoneRef.current) return;
     if (engineRef.current.pendingRebet) return; // 再遊技は自動ベット
     playSfx('bet');
-    cabinetViewRef.current?.press('bet');
+    const animId: ControlId =
+      selectedBetRef.current === 1 && hasMultipleBets(machineRef.current) ? 'oneBet' : 'bet';
+    cabinetViewRef.current?.press(animId);
     betDoneRef.current = true;
     setBetDone(true);
   }, [playSfx]);
@@ -724,12 +726,28 @@ export function App() {
     (bet: number) => {
       if (phaseRef.current !== 'ready' || engineRef.current.pendingRebet) return;
       if (!availableBets(machineRef.current).includes(bet)) return;
+      if (selectedBetRef.current === bet && betDoneRef.current) return;
       selectedBetRef.current = bet;
       setSelectedBet(bet);
+      betDoneRef.current = true;
+      setBetDone(true);
+      cabinetViewRef.current?.press(bet === 1 ? 'oneBet' : 'bet');
       playSfx('bet');
     },
     [playSfx],
   );
+
+  /** 3D 筐体の MAX BET ボタン。複数規定数機種では最大規定数への切替＋BET を兼ねる */
+  const pressMaxBet = useCallback(() => {
+    const choices = availableBets(machineRef.current);
+    if (choices.length > 1) selectBetMode(Math.max(...choices));
+    else pressBet();
+  }, [pressBet, selectBetMode]);
+
+  /** 3D 筐体の 1 BET ボタン */
+  const pressOneBet = useCallback(() => {
+    selectBetMode(1);
+  }, [selectBetMode]);
 
   const pullLever = useCallback(() => {
     if (phaseRef.current !== 'ready' || sessionRef.current !== null) return;
@@ -1183,6 +1201,10 @@ export function App() {
     (noticeMode === 'flag' ? pendingBonus : noticeMode === 'release' ? pendingBonus && !engine.lid : false) ||
     (subFxOn && subView.lamp);
   const lampRainbow = subFxOn && subView.zone?.rainbow === true;
+  const betChoices = availableBets(machine);
+  const multiBet = betChoices.length > 1;
+  const maxBet = Math.max(...betChoices);
+  const supportsOneBet = multiBet && betChoices.includes(1);
   const activeBet = engine.pendingRebet ? (engine.lastBet ?? machine.bet) : selectedBet;
   const cabinetLamps = statusLamps({ phase, betDone, pendingRebet: engine.pendingRebet, bet: activeBet });
 
@@ -1209,7 +1231,8 @@ export function App() {
       win: winShown,
       lamps: cabinetLamps,
       notice: lampOn ? (lampRainbow ? 'rainbow' : 'on') : 'off',
-      betLit: phase === 'ready' && !betDone && !engine.pendingRebet,
+      betLit: phase === 'ready' && !engine.pendingRebet && (!betDone || (multiBet && selectedBet !== maxBet)),
+      oneBetLit: supportsOneBet && phase === 'ready' && !engine.pendingRebet && (!betDone || selectedBet !== 1),
       leverLit: cabinetLamps.start,
       stopLit: reels.map((reel) => phase === 'spinning' && armed && !reel.stopped),
       flash: flashOn,
@@ -1384,7 +1407,7 @@ export function App() {
       </header>
 
       <div className="slot-workspace">
-        <section className="stage-pane" data-mood={stageMood} data-camera={cameraMode}>
+        <section className={`stage-pane ${multiBet ? 'has-bet-modes' : ''}`} data-mood={stageMood} data-camera={cameraMode}>
           <DataLampBar stats={playStats} statusChips={statusChips} />
 
           <div className={`cabinet stage-cabinet-wrap ${glUnavailable ? '' : 'cabinet-gl'}`}>
@@ -1555,12 +1578,30 @@ export function App() {
                   <button
                     className="bet-btn"
                     ref={anchorRef('bet')}
-                    {...bindInstantControl('bet', pressBet, 10)}
-                    disabled={phase !== 'ready' || betDone || engine.pendingRebet}
+                    {...bindInstantControl('bet', pressMaxBet, 10)}
+                    disabled={phase !== 'ready' || engine.pendingRebet || (betDone && (!multiBet || selectedBet === maxBet))}
                     data-testid="bet"
-                    title={engine.pendingRebet ? '再遊技（自動ベット）' : 'MAX BET'}
+                    title={engine.pendingRebet ? '再遊技（自動ベット）' : multiBet ? `${maxBet}枚掛け (MAX BET)` : 'MAX BET'}
                   >
-                    {betDone ? 'BET済' : engine.pendingRebet ? '再遊技' : 'BET (B)'}
+                    {betDone && (!multiBet || selectedBet === maxBet)
+                      ? 'BET済'
+                      : engine.pendingRebet
+                        ? '再遊技'
+                        : multiBet
+                          ? `${maxBet}BET`
+                          : 'BET (B)'}
+                  </button>
+                  <button
+                    className="one-bet-btn"
+                    ref={anchorRef('oneBet')}
+                    {...bindInstantControl('oneBet', pressOneBet, 10)}
+                    disabled={!supportsOneBet || phase !== 'ready' || engine.pendingRebet || (betDone && selectedBet === 1)}
+                    hidden={glUnavailable && !supportsOneBet}
+                    data-testid="one-bet"
+                    aria-label="1 BET"
+                    title={supportsOneBet ? '1枚掛け (1)' : 'この機種は1枚掛け非対応'}
+                  >
+                    1 BET
                   </button>
                   <button
                     className="lever"
@@ -1612,105 +1653,125 @@ export function App() {
             )}
           </div>
 
-          {hasMultipleBets(machine) && (
-            <div className="bet-mode-bar" role="group" aria-label="規定数切替" data-testid="bet-mode-bar">
-              {availableBets(machine).map((b) => (
-                <button
-                  key={b}
-                  type="button"
-                  className={`bet-mode-btn ${activeBet === b ? 'bet-mode-btn-active' : ''}`}
-                  onClick={() => selectBetMode(b)}
-                  disabled={phase !== 'ready' || engine.pendingRebet}
-                  aria-pressed={activeBet === b}
-                  data-testid={`bet-mode-${b}`}
-                  title={engine.pendingRebet ? '再遊技中は直前の規定数に固定されます' : `${b}枚掛けに切り替えます（キー ${b}）`}
-                >
-                  {b}枚掛け ({b})
-                </button>
-              ))}
+          <div className="stage-controls-footer">
+            {multiBet && (
+              <div className="bet-mode-bar" role="group" aria-label="規定数切替" data-testid="bet-mode-bar">
+                {betChoices.map((b) => (
+                  <button
+                    key={b}
+                    type="button"
+                    className={`bet-mode-btn ${activeBet === b ? 'bet-mode-btn-active' : ''}`}
+                    {...bindInstantControl(`bet-mode-${b}`, () => selectBetMode(b), 10)}
+                    disabled={phase !== 'ready' || engine.pendingRebet}
+                    aria-pressed={activeBet === b}
+                    data-testid={`bet-mode-${b}`}
+                    title={engine.pendingRebet ? '再遊技中は直前の規定数に固定されます' : `${b}枚掛けに切り替えます（キー ${b}）`}
+                  >
+                    <span>{b}枚掛け</span>
+                    <kbd>{b}</kbd>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="key-bar" role="group" aria-label="キーボード・クリック操作バー">
+              <button
+                type="button"
+                className={`key-chip ${betKeyReady ? 'key-amber' : ''}`}
+                {...bindInstantControl('bet', pressBet, 10)}
+                disabled={!betKeyReady}
+                data-testid="bar-bet"
+                title={multiBet ? `${activeBet}枚掛け BET (B)` : 'MAX BET (B)'}
+              >
+                <kbd>B</kbd>{' '}
+                {engine.pendingRebet
+                  ? '再遊技'
+                  : betDone
+                    ? multiBet
+                      ? `${activeBet}BET済`
+                      : 'BET済'
+                    : multiBet
+                      ? `${activeBet}BET`
+                      : 'BET'}
+              </button>
+              <button
+                type="button"
+                className={`key-chip ${phase === 'waiting' ? 'key-wait' : leverKeyReady ? 'key-amber' : ''}`}
+                {...bindInstantControl('lever', pullLever, 14)}
+                disabled={phase !== 'ready'}
+                data-testid="bar-lever"
+                title="スタートレバー (Space)"
+              >
+                <kbd>Space</kbd> {phase === 'waiting' ? 'ウエイト中' : 'レバー'}
+              </button>
+              {(['J', 'K', 'L'] as const).map((k, reel) => {
+                const ready = stopKeyReady(reel);
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    className={`key-chip ${ready ? 'key-blue' : ''}`}
+                    {...bindInstantControl(`stop${reel}` as ControlId, () => stopReel(reel), 8)}
+                    disabled={!ready}
+                    data-testid={`bar-stop-${reel}`}
+                    title={`${['左', '中', '右'][reel]}ストップ (${k})`}
+                  >
+                    <kbd>{k}</kbd> {['左', '中', '右'][reel]}
+                  </button>
+                );
+              })}
             </div>
-          )}
 
-          <div className="key-bar" role="group" aria-label="キーボード・クリック操作バー">
-            <button
-              type="button"
-              className={`key-chip ${betKeyReady ? 'key-amber' : ''}`}
-              {...bindInstantControl('bet', pressBet, 10)}
-              disabled={!betKeyReady}
-              data-testid="bar-bet"
-              title="MAX BET (B)"
-            >
-              <kbd>B</kbd> {engine.pendingRebet ? '再遊技' : betDone ? 'BET済' : 'BET'}
-            </button>
-            <button
-              type="button"
-              className={`key-chip ${phase === 'waiting' ? 'key-wait' : leverKeyReady ? 'key-amber' : ''}`}
-              {...bindInstantControl('lever', pullLever, 14)}
-              disabled={phase !== 'ready'}
-              data-testid="bar-lever"
-              title="スタートレバー (Space)"
-            >
-              <kbd>Space</kbd> {phase === 'waiting' ? 'ウエイト中' : 'レバー'}
-            </button>
-            {(['J', 'K', 'L'] as const).map((k, reel) => {
-              const ready = stopKeyReady(reel);
-              return (
-                <button
-                  key={k}
-                  type="button"
-                  className={`key-chip ${ready ? 'key-blue' : ''}`}
-                  {...bindInstantControl(`stop${reel}` as ControlId, () => stopReel(reel), 8)}
-                  disabled={!ready}
-                  data-testid={`bar-stop-${reel}`}
-                  title={`${['左', '中', '右'][reel]}ストップ (${k})`}
-                >
-                  <kbd>{k}</kbd> {['左', '中', '右'][reel]}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="mobile-play-deck" role="group" aria-label="タッチ操作デッキ">
-            <button
-              type="button"
-              className={`mobile-deck-btn mobile-bet-btn ${betKeyReady ? 'is-lit' : ''}`}
-              {...bindInstantControl('bet', pressBet, 10)}
-              disabled={!betKeyReady}
-              data-testid="mobile-bet"
-              aria-label="MAX BET"
-            >
-              {engine.pendingRebet ? '再遊技' : betDone ? 'BET済' : 'BET'}
-            </button>
-            <button
-              type="button"
-              className={`mobile-deck-btn mobile-lever-btn ${phase === 'waiting' ? 'is-wait' : leverKeyReady ? 'is-lit' : ''}`}
-              {...bindInstantControl('lever', pullLever, 14)}
-              disabled={phase !== 'ready'}
-              data-testid="mobile-lever"
-              aria-label="スタートレバー"
-            >
-              <span className="mobile-lever-ball" aria-hidden />
-              <span>{phase === 'waiting' ? 'WAIT' : 'START'}</span>
-            </button>
-            <span className="mobile-deck-divider" aria-hidden />
-            {[0, 1, 2].map((reel) => {
-              const ready = stopKeyReady(reel);
-              const navTarget = ready && navDisplay?.correctFirst === reel;
-              return (
-                <button
-                  key={reel}
-                  type="button"
-                  className={`mobile-deck-btn mobile-stop-btn ${ready ? 'is-lit' : ''} ${navTarget ? 'is-nav' : ''}`}
-                  {...bindInstantControl(`stop${reel}` as ControlId, () => stopReel(reel), 8)}
-                  disabled={!ready}
-                  data-testid={`mobile-stop-${reel}`}
-                  aria-label={`${['左', '中', '右'][reel]}ストップ`}
-                >
-                  <span className="mobile-stop-label">{['左', '中', '右'][reel]}</span>
-                  <span className="mobile-stop-num">{['1', '2', '3'][reel]}</span>
-                </button>
-              );
-            })}
+            <div className="mobile-play-deck" role="group" aria-label="タッチ操作デッキ">
+              <button
+                type="button"
+                className={`mobile-deck-btn mobile-bet-btn ${betKeyReady ? 'is-lit' : ''}`}
+                {...bindInstantControl('bet', pressBet, 10)}
+                disabled={!betKeyReady}
+                data-testid="mobile-bet"
+                aria-label={multiBet ? `${activeBet}枚掛け BET` : 'MAX BET'}
+              >
+                {engine.pendingRebet
+                  ? '再遊技'
+                  : betDone
+                    ? multiBet
+                      ? `${activeBet}BET済`
+                      : 'BET済'
+                    : multiBet
+                      ? `${activeBet}BET`
+                      : 'BET'}
+              </button>
+              <button
+                type="button"
+                className={`mobile-deck-btn mobile-lever-btn ${phase === 'waiting' ? 'is-wait' : leverKeyReady ? 'is-lit' : ''}`}
+                {...bindInstantControl('lever', pullLever, 14)}
+                disabled={phase !== 'ready'}
+                data-testid="mobile-lever"
+                aria-label="スタートレバー"
+              >
+                <span className="mobile-lever-ball" aria-hidden />
+                <span>{phase === 'waiting' ? 'WAIT' : 'START'}</span>
+              </button>
+              <span className="mobile-deck-divider" aria-hidden />
+              {[0, 1, 2].map((reel) => {
+                const ready = stopKeyReady(reel);
+                const navTarget = ready && navDisplay?.correctFirst === reel;
+                return (
+                  <button
+                    key={reel}
+                    type="button"
+                    className={`mobile-deck-btn mobile-stop-btn ${ready ? 'is-lit' : ''} ${navTarget ? 'is-nav' : ''}`}
+                    {...bindInstantControl(`stop${reel}` as ControlId, () => stopReel(reel), 8)}
+                    disabled={!ready}
+                    data-testid={`mobile-stop-${reel}`}
+                    aria-label={`${['左', '中', '右'][reel]}ストップ`}
+                  >
+                    <span className="mobile-stop-label">{['左', '中', '右'][reel]}</span>
+                    <span className="mobile-stop-num">{['1', '2', '3'][reel]}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </section>
 

@@ -251,7 +251,7 @@ function displayKey(c: DisplayVisorContent): string {
 // ---------------------------------------------------------------------------
 // 公開インタフェース
 
-export type ControlId = 'bet' | 'lever' | 'stop0' | 'stop1' | 'stop2';
+export type ControlId = 'bet' | 'oneBet' | 'lever' | 'stop0' | 'stop1' | 'stop2';
 
 export interface CabinetState {
   credit: number;
@@ -259,6 +259,7 @@ export interface CabinetState {
   lamps: StatusLamps;
   notice: 'off' | 'on' | 'rainbow';
   betLit: boolean;
+  oneBetLit?: boolean;
   leverLit: boolean;
   stopLit: readonly boolean[];
   flash: boolean | null;
@@ -958,6 +959,8 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
     obLabel.rotation.x = -Math.PI / 2;
     obLabel.position.y = mm(4.1);
     obLabel.castShadow = false;
+    pressables.oneBet = { cap: obCap, restY: mm(6.0), travel: mm(2.4) };
+    anchorTargets.oneBet = { object: obCap, halfW: mm(16), halfH: mm(15) };
 
     // 精算（PAYOUT）小型丸ボタン
     const pb = cd.payoutBtn;
@@ -1257,8 +1260,11 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
       let hw = rawHw;
       let hh = rawHh;
       if (id === 'bet') {
-        hw = Math.max(rawHw, Math.min(26, pxPerKoma * mm(34)));
+        hw = Math.max(rawHw, Math.min(26, pxPerKoma * mm(32)));
         hh = Math.max(rawHh, Math.min(18, pxPerKoma * mm(20)));
+      } else if (id === 'oneBet') {
+        hw = Math.max(rawHw, Math.min(18, pxPerKoma * mm(16)));
+        hh = Math.max(rawHh, Math.min(18, pxPerKoma * mm(18)));
       } else if (id === 'lever') {
         const minR = Math.min(22, pxPerKoma * mm(24));
         hw = Math.max(rawHw, minR);
@@ -1334,7 +1340,14 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
     const betLevel = state.betLit ? (blink ? 1.85 : 0.85) : 0.06;
     betMaterial.emissiveIntensity = betLevel;
     betHalo.opacity = state.betLit ? betLevel * 0.2 : 0;
-    oneBetMaterial.emissiveIntensity = state.lamps.betCount === 1 ? 1.5 : state.betLit ? 0.35 : 0.06;
+    oneBetMaterial.emissiveIntensity =
+      state.lamps.betCount === 1
+        ? 1.9
+        : state.oneBetLit
+          ? blink
+            ? 1.45
+            : 0.75
+          : 0.06;
     leverRingMaterial.emissiveIntensity = state.leverLit ? 2.2 : 0.08;
     coinLedMat.emissiveIntensity = state.lamps.insert && blink ? 2.6 : 0.08;
 
