@@ -97,6 +97,21 @@ export interface CabinetSpec {
     readonly frontZ: number;
     readonly glassZ: number;
   };
+  readonly dotLcdBay: {
+    readonly yTop: number;
+    readonly yBot: number;
+    readonly centerY: number;
+    readonly lcdWidth: number;
+    readonly lcdHeight: number;
+    readonly logicalWidth: number;
+    readonly logicalHeight: number;
+    readonly screenZ: number;
+    readonly hoodFrontZ: number;
+    readonly glassZ: number;
+    readonly sideLensCenterX: number;
+    readonly sideLensWidth: number;
+    readonly sideLensHeight: number;
+  };
   readonly reelZone: {
     readonly yTop: number;
     readonly yBot: number;
@@ -190,6 +205,8 @@ export interface CabinetSpec {
     readonly speakerY: number;
     readonly speakerWidth: number;
     readonly speakerHeight: number;
+    readonly ashtray: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+    readonly specPlate: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
     readonly medal: { readonly diameter: number; readonly thickness: number; readonly count: number };
   };
   readonly camera: {
@@ -202,6 +219,11 @@ export interface CabinetSpec {
     readonly playZoomDistance: number;
     readonly playZoomRise: number;
     readonly playZoomCenterY: number;
+    readonly focusWidthMm: number;
+    readonly focusMobileWidthMm: number;
+    readonly focusHeightMm: number;
+    readonly focusCenterYMm: number;
+    readonly focusRise: number;
   };
 }
 
@@ -232,9 +254,9 @@ export const VIEW_CENTER_Y = CABINET_SPEC.camera.viewCenterY;
 export const CAMERA_DISTANCE = CABINET_SPEC.camera.distance;
 export const CAMERA_RISE = CABINET_SPEC.camera.rise;
 
-/** カメラモード: 全体 / プレイズーム / 3D自由鑑賞 */
-export type CabinetCameraMode = 'full' | 'play' | 'inspect';
-export const CAMERA_MODES: readonly CabinetCameraMode[] = ['full', 'play', 'inspect'];
+/** カメラモード: 全体 / プレイズーム / プレイ特化 / 3D自由鑑賞 */
+export type CabinetCameraMode = 'full' | 'play' | 'focus' | 'inspect';
+export const CAMERA_MODES: readonly CabinetCameraMode[] = ['full', 'play', 'focus', 'inspect'];
 
 /** リールパネル化粧面の正面 z */
 export const PANEL_Z = mm(CABINET_SPEC.reelZone.frontZ);

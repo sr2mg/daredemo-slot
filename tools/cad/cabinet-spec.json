@@ -1,8 +1,8 @@
 {
   "meta": {
     "name": "daredemo-slot-a-type-cabinet",
-    "version": "1.0.0",
-    "standard": "Japanese Pachislo 4th-5th Gen A-Type (475 x 810 x 380 mm)",
+    "version": "2.0.0",
+    "standard": "Japanese Pachislo 4th-5th Gen A-Type with Dot Matrix LCD (475 x 810 x 380 mm)",
     "mmPerKoma": 47.5,
     "units": "mm",
     "coordinateSystem": "+X right, +Y up, +Z toward player, Y=0 reel window mid-line, Z=0 reel strip front face"
@@ -11,8 +11,8 @@
     "width": 475.0,
     "height": 810.0,
     "depth": 370.0,
-    "topY": 338.0,
-    "bottomY": -472.0,
+    "topY": 355.0,
+    "bottomY": -455.0,
     "wallThickness": 10.0,
     "frontZ": 26.0,
     "backZ": -344.0,
@@ -22,8 +22,8 @@
   "door": {
     "width": 455.0,
     "height": 785.0,
-    "topY": 325.5,
-    "bottomY": -459.5,
+    "topY": 342.5,
+    "bottomY": -442.5,
     "shadowGap": 2.5,
     "frontZ": 26.0,
     "chassisBackZ": -28.0,
@@ -32,9 +32,9 @@
     "pillarOuterX": 227.5,
     "sidePrismCenterX": 216.25,
     "sidePrismWidth": 9.0,
-    "sidePrismYTop": 260.0,
-    "sidePrismYBot": -85.0,
-    "hingeYs": [200.0, -290.0]
+    "sidePrismYTop": 290.0,
+    "sidePrismYBot": -78.0,
+    "hingeYs": [215.0, -275.0]
   },
   "reels": {
     "count": 3,
@@ -55,73 +55,89 @@
     "dividerZBack": 3.5
   },
   "zones": [
-    { "id": "outerTopRim", "yTop": 338.0, "yBot": 328.0, "height": 10.0 },
-    { "id": "topCanopy", "yTop": 328.0, "yBot": 270.0, "height": 58.0 },
-    { "id": "upperPanel", "yTop": 270.0, "yBot": 98.0, "height": 172.0 },
-    { "id": "reelZone", "yTop": 98.0, "yBot": -96.0, "height": 194.0 },
-    { "id": "displayVisor", "yTop": -96.0, "yBot": -144.0, "height": 48.0 },
-    { "id": "controlDeck", "yTop": -144.0, "yBot": -252.0, "height": 108.0 },
-    { "id": "lowerPanel", "yTop": -252.0, "yBot": -366.0, "height": 114.0 },
-    { "id": "lowerTray", "yTop": -366.0, "yBot": -462.0, "height": 96.0 },
-    { "id": "outerBottomRim", "yTop": -462.0, "yBot": -472.0, "height": 10.0 }
+    { "id": "outerTopRim", "yTop": 355.0, "yBot": 345.0, "height": 10.0 },
+    { "id": "topCanopy", "yTop": 345.0, "yBot": 297.0, "height": 48.0 },
+    { "id": "upperPanel", "yTop": 297.0, "yBot": 142.0, "height": 155.0 },
+    { "id": "dotLcdBay", "yTop": 142.0, "yBot": 88.0, "height": 54.0 },
+    { "id": "reelZone", "yTop": 88.0, "yBot": -88.0, "height": 176.0 },
+    { "id": "displayVisor", "yTop": -88.0, "yBot": -132.0, "height": 44.0 },
+    { "id": "controlDeck", "yTop": -132.0, "yBot": -236.0, "height": 104.0 },
+    { "id": "lowerPanel", "yTop": -236.0, "yBot": -344.0, "height": 108.0 },
+    { "id": "lowerTray", "yTop": -344.0, "yBot": -445.0, "height": 101.0 },
+    { "id": "outerBottomRim", "yTop": -445.0, "yBot": -455.0, "height": 10.0 }
   ],
   "topCanopy": {
-    "yTop": 328.0,
-    "yBot": 270.0,
-    "centerY": 299.0,
+    "yTop": 345.0,
+    "yBot": 297.0,
+    "centerY": 321.0,
     "frontZ": 46.0,
     "speakerCenterX": 162.0,
-    "speakerWidth": 68.0,
-    "speakerHeight": 38.0,
-    "speakerY": 299.0,
+    "speakerWidth": 66.0,
+    "speakerHeight": 34.0,
+    "speakerY": 321.0,
     "centerPrismWidth": 216.0,
-    "centerPrismHeight": 32.0,
+    "centerPrismHeight": 28.0,
     "centerPrismSegments": 5,
     "cornerPrismCenterX": 214.0,
     "cornerPrismWidth": 18.0,
-    "cornerPrismHeight": 32.0
+    "cornerPrismHeight": 28.0
   },
   "upperPanel": {
-    "centerY": 184.0,
-    "artWidth": 336.0,
-    "artHeight": 159.6,
+    "centerY": 219.5,
+    "artWidth": 308.0,
+    "artHeight": 146.3,
     "artAspect": 2.1052631578947367,
     "frontZ": 26.0,
     "glassZ": 28.0
   },
+  "dotLcdBay": {
+    "yTop": 142.0,
+    "yBot": 88.0,
+    "centerY": 115.0,
+    "lcdWidth": 136.0,
+    "lcdHeight": 38.0,
+    "logicalWidth": 64,
+    "logicalHeight": 18,
+    "screenZ": 20.5,
+    "hoodFrontZ": 28.5,
+    "glassZ": 26.8,
+    "sideLensCenterX": 134.0,
+    "sideLensWidth": 56.0,
+    "sideLensHeight": 32.0
+  },
   "reelZone": {
-    "yTop": 98.0,
-    "yBot": -96.0,
+    "yTop": 88.0,
+    "yBot": -88.0,
     "faceHalfWidth": 205.0,
     "frontZ": 26.0,
     "glassZ": 24.5,
     "bezelThickness": 4.5,
     "paylineX": 140.0,
-    "paylineYs": [46.0, 23.0, 0.0, -23.0, -46.0],
+    "paylineYs": [44.0, 22.0, 0.0, -22.0, -44.0],
     "paylineLineIndices": [2, 3, 1, 3, 2],
     "noticeWindow": {
       "x": -174.0,
-      "y": -48.0,
+      "y": -46.0,
       "width": 42.0,
       "height": 30.0,
       "frontZ": 26.0
     }
   },
   "displayVisor": {
-    "centerY": -120.0,
+    "centerY": -110.0,
     "width": 384.0,
-    "height": 42.0,
+    "height": 38.0,
     "frontZ": 27.0
   },
   "controlDeck": {
-    "yTop": -144.0,
-    "yBot": -252.0,
+    "yTop": -132.0,
+    "yBot": -236.0,
     "maxZ": 122.0,
-    "shelfA": [26.0, -144.0],
-    "shelfB": [92.0, -182.0],
-    "faceB": [122.0, -240.0],
-    "chinBottom": [118.0, -252.0],
-    "chinBack": [42.0, -252.0],
+    "shelfA": [26.0, -132.0],
+    "shelfB": [92.0, -169.0],
+    "faceB": [122.0, -225.0],
+    "chinBottom": [118.0, -236.0],
+    "chinBack": [42.0, -236.0],
     "stopPlate": {
       "s": 0.5,
       "width": 224.0,
@@ -177,57 +193,74 @@
     }
   },
   "lowerPanel": {
-    "yTop": -252.0,
-    "yBot": -366.0,
-    "centerY": -309.0,
+    "yTop": -236.0,
+    "yBot": -344.0,
+    "centerY": -290.0,
     "width": 348.0,
-    "height": 100.0,
+    "height": 94.0,
     "frontZ": 30.0,
     "glassZ": 32.0
   },
   "lowerTray": {
-    "yTop": -366.0,
-    "yBot": -462.0,
-    "centerY": -414.0,
+    "yTop": -344.0,
+    "yBot": -445.0,
+    "centerY": -394.5,
     "outerWidth": 304.0,
     "innerWidth": 272.0,
     "backZ": 26.0,
     "maxZ": 134.0,
     "innerFrontZ": 118.0,
-    "floorOuterY": -456.0,
-    "floorInnerY": -444.0,
-    "frontRimTopY": -402.0,
+    "floorOuterY": -439.0,
+    "floorInnerY": -427.0,
+    "frontRimTopY": -385.0,
     "payoutChute": {
       "x": 0.0,
-      "y": -402.0,
+      "y": -384.0,
       "width": 62.0,
       "height": 34.0,
       "recessBackZ": -20.0
     },
     "drainLever": {
       "x": 152.0,
-      "y": -436.0,
+      "y": -419.0,
       "z": 78.0
     },
     "speakerCenterX": 192.0,
-    "speakerY": -414.0,
-    "speakerWidth": 54.0,
-    "speakerHeight": 66.0,
+    "speakerY": -416.0,
+    "speakerWidth": 52.0,
+    "speakerHeight": 48.0,
+    "ashtray": {
+      "x": 192.0,
+      "y": -366.0,
+      "width": 48.0,
+      "height": 24.0
+    },
+    "specPlate": {
+      "x": -192.0,
+      "y": -366.0,
+      "width": 48.0,
+      "height": 24.0
+    },
     "medal": {
       "diameter": 25.0,
       "thickness": 1.8,
-      "count": 20
+      "count": 24
     }
   },
   "camera": {
     "viewW": 10.8,
     "viewH": 17.6,
-    "playH": 9.2,
-    "viewCenterY": -1.4105263157894737,
+    "playH": 9.8,
+    "viewCenterY": -1.0526315789473684,
     "distance": 22.5,
-    "rise": 5.4,
-    "playZoomDistance": 12.2,
-    "playZoomRise": 1.65,
-    "playZoomCenterY": -1.55
+    "rise": 5.2,
+    "playZoomDistance": 14.8,
+    "playZoomRise": 2.0,
+    "playZoomCenterY": -0.55,
+    "focusWidthMm": 416.0,
+    "focusMobileWidthMm": 394.0,
+    "focusHeightMm": 304.0,
+    "focusCenterYMm": 6.0,
+    "focusRise": 0.6
   }
 }

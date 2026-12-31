@@ -105,9 +105,13 @@ import {
   createLowerPanelTexture,
   createNoticeGraphicTexture,
   createReelFaceplateTexture,
+  createSpecPlateTexture,
+  createStopCoreEmissiveMap,
   drawDisplayVisor,
 } from './cabinet-textures.js';
 import type { DisplayVisorContent } from './cabinet-textures.js';
+import { createDotLcdUnit } from './dot-lcd.js';
+import type { DotLcdCustomRenderer, DotLcdInput, DotLcdMode } from './dot-lcd.js';
 import { createReelDrum, drumApothem, LAMPS_ALL_ON } from './reel-gl.js';
 import type { LampLevels, ReelDrum, SymbolLook } from './reel-gl.js';
 
@@ -136,7 +140,7 @@ export {
   sevenSegmentMask,
   validateCabinetZones,
 };
-export type { CabinetCameraMode, CabinetSpec, CabinetZoneSpec, SurfaceFrame };
+export type { CabinetCameraMode, CabinetSpec, CabinetZoneSpec, DotLcdCustomRenderer, DotLcdInput, DotLcdMode, SurfaceFrame };
 
 // ---------------------------------------------------------------------------
 // 後段シェーダー（色相を保つ高輝度リミッタ＋高域通過ブルーム）
@@ -258,6 +262,8 @@ export interface CabinetState {
   inBonus?: boolean;
   /** 下パネル消灯（確定フラッシュ暗転や演出時） */
   lowerPanelOff?: boolean;
+  /** 64×18 ドット液晶の表示指示（未指定時は idle 表示） */
+  dot?: DotLcdInput;
 }
 
 export interface CabinetView {
@@ -267,6 +273,10 @@ export interface CabinetView {
   setState(state: CabinetState): void;
   press(control: ControlId): void;
   setCameraMode(mode: CabinetCameraMode): void;
+  /** 将来の独自アニメーション演出を 64×18 ドット液晶へ差し込む */
+  setDotRenderer(fn: DotLcdCustomRenderer | null): void;
+  /** 64×18 の生インデックスバッファ（0〜7）をドット液晶へ直接表示 */
+  setDotFrame(pixels: Uint8Array | null): void;
   /** デバッグ・多視点検証用: 任意の角度・距離へ即時移動 */
   setCameraPose(azimuthDeg: number, elevationDeg: number, distance: number, targetY?: number): void;
   /** CAD GLB の読み込みが完了しているか */
@@ -312,7 +322,11 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = PCFShadowMap;
   renderer.shadowMap.autoUpdate = false;
-  const maxPixelRatio = options.maxPixelRatio ?? 3;
+  const isMobileGpu =
+    typeof window !== 'undefined' &&
+    (window.matchMedia?.('(pointer: coarse)').matches === true ||
+      Math.min(window.innerWidth || 9999, window.innerHeight || 9999) <= 600);
+  const maxPixelRatio = options.maxPixelRatio ?? (isMobileGpu ? 2 : 3);
 
   let disposed = false;
   let rafId = 0;
@@ -339,8 +353,9 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
   controls.minPolarAngle = Math.PI * 0.16;
   controls.maxPolarAngle = Math.PI * 0.68;
   controls.enabled = false;
+  canvas.style.touchAction = 'pan-y';
 
-  const composerTarget = new WebGLRenderTarget(1, 1, { type: HalfFloatType, samples: 4 });
+  const composerTarget = new WebGLRenderTarget(1, 1, { type: HalfFloatType, samples: isMobileGpu ? 2 : 4 });
   const composer = new EffectComposer(renderer, composerTarget);
   composer.addPass(new RenderPass(scene, camera));
   const ceiling = new ShaderPass(CEILING_SHADER);
@@ -467,6 +482,25 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
   upperGlass.castShadow = false;
   upperGlass.receiveShadow = false;
 
+  // --- Zone 2.5: 64×18 ドットマトリクス液晶ユニット -------------------------
+  const lcdSpec = CABINET_SPEC.dotLcdBay;
+  const dotLcd = track(createDotLcdUnit());
+  const dotScreenMat = track(new MeshBasicMaterial({ map: dotLcd.texture, toneMapped: false }));
+  const dotScreen = add(new PlaneGeometry(mm(lcdSpec.lcdWidth), mm(lcdSpec.lcdHeight)), dotScreenMat);
+  dotScreen.position.set(0, mm(lcdSpec.centerY), mm(lcdSpec.screenZ));
+  dotScreen.castShadow = false;
+  // フード開口 138.58 × 40.58 mm に隙間なく収まるスモーク保護ガラス
+  const dotGlass = add(
+    new PlaneGeometry(mm(lcdSpec.lcdWidth + 2.4), mm(lcdSpec.lcdHeight + 2.4)),
+    mats.antiGlareGlass,
+  );
+  dotGlass.position.set(0, mm(lcdSpec.centerY), mm(lcdSpec.glassZ));
+  dotGlass.castShadow = false;
+  dotGlass.receiveShadow = false;
+  const dotBounce = new PointLight(0xffb448, 0.72, mm(95), 1.8);
+  dotBounce.position.set(0, mm(lcdSpec.centerY), mm(lcdSpec.hoodFrontZ + 1.5));
+  shell.add(dotBounce);
+
   // --- Zone 3: リール化粧フェイスプレート・窓ガラス・5 ラインランプ・告知窓 ---
   const rz = CABINET_SPEC.reelZone;
   {
@@ -513,6 +547,19 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
     const faceplate = add(geometry, faceMat);
     faceplate.position.z = PANEL_Z - depth;
     faceplate.castShadow = false;
+  }
+
+  // 化粧板四隅と表示バイザー両脇の極小十字ビス
+  {
+    const faceScrews = new Group();
+    faceScrews.rotation.x = Math.PI / 2;
+    faceScrews.position.z = PANEL_Z;
+    shell.add(faceScrews);
+    for (const sx of [-1, 1]) {
+      addScrew(faceScrews, sx * mm(196), -mm(rz.yTop - 7), mm(1.8));
+      addScrew(faceScrews, sx * mm(196), -mm(rz.yBot + 7), mm(1.8));
+      addScrew(faceScrews, sx * mm(198), -mm(CABINET_SPEC.displayVisor.centerY), mm(1.8));
+    }
   }
 
   // リール奥の完全遮光背板（21 コマドラム半径 159.4mm より後ろへ逃がす）
@@ -662,7 +709,8 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
   const pressables: Partial<Record<ControlId, Pressable>> = {};
   const anchorTargets: Partial<Record<ControlId, { object: Object3D; halfW: number; halfH: number }>> = {};
 
-  // ストップボタン 3 基（CAD 座: 法線方向 +2.2 mm, 直径 36 mm 内に Ø34 mm クロムカラーを格納）
+  // ストップボタン 3 基（CAD 座: 法線方向 +2.2 mm, 直径 36 mm 内に Ø34 mm クロムカラー＋集光コア）
+  const stopCoreTex = track(createStopCoreEmissiveMap());
   const stopMaterials: MeshPhysicalMaterial[] = [];
   const stopRingMaterials: MeshStandardMaterial[] = [];
   const stopHalos: MeshBasicMaterial[] = [];
@@ -684,6 +732,15 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
     new Vector2(mm(4.0), mm(8.5)),
     new Vector2(0, mm(8.2)),
   ];
+  const projectPlanarRadialUv = (geom: BufferGeometry, diameter: number) => {
+    const pos = geom.getAttribute('position');
+    const uv = new Float32Array(pos.count * 2);
+    for (let i = 0; i < pos.count; i++) {
+      uv[i * 2] = pos.getX(i) / diameter + 0.5;
+      uv[i * 2 + 1] = pos.getZ(i) / diameter + 0.5;
+    }
+    geom.setAttribute('uv', new BufferAttribute(uv, 2));
+  };
   cd.stopButtons.xs.forEach((xMm, reel) => {
     const button = onSurface(deckSurfaceMm(cd.shelfB, cd.faceB, cd.stopButtons.s, xMm), mm(2.2));
     shell.add(button);
@@ -702,12 +759,15 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
         clearcoat: 1.0,
         clearcoatRoughness: 0.04,
         emissive: STOP_IDLE.clone(),
+        emissiveMap: stopCoreTex,
         emissiveIntensity: 0.9,
         side: DoubleSide,
       }),
     );
     stopMaterials.push(capMat);
-    const cap = add(new LatheGeometry(stopCapProfile, 56), capMat, button);
+    const capGeom = new LatheGeometry(stopCapProfile, 56);
+    projectPlanarRadialUv(capGeom, mm(25.6));
+    const cap = add(capGeom, capMat, button);
     cap.position.y = mm(3.2);
     const stopHalo = makeHalo(mm(66), button);
     haloMeshes.get(stopHalo)!.rotation.x = -Math.PI / 2;
@@ -941,35 +1001,67 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
   lowerGlass.castShadow = false;
   lowerGlass.receiveShadow = false;
 
-  // --- Zone 7: 下皿内部の銀色 3D パチスロメダル群（InstancedMesh） ----------
+  // --- Zone 7: 左下型式・証紙ステッカー & 下皿の刻印段付き 3D 銀メダル 24 枚 -
+  {
+    const sp = CABINET_SPEC.lowerTray.specPlate;
+    const specMat = track(
+      new MeshStandardMaterial({
+        map: track(createSpecPlateTexture()),
+        roughness: 0.36,
+        metalness: 0.28,
+      }),
+    );
+    // CAD 額縁内面 z=25.20 に対して z=25.60 に配置（開口 41×17 mm 内に収まる 40.4×16.4 mm）
+    const specSticker = add(new PlaneGeometry(mm(40.4), mm(16.4)), specMat);
+    specSticker.position.set(mm(sp.x), mm(sp.y), mm(25.6));
+    specSticker.castShadow = false;
+  }
   {
     const tr = CABINET_SPEC.lowerTray;
     const med = tr.medal;
-    const medalGeom = track(new CylinderGeometry(mm(med.diameter / 2), mm(med.diameter / 2), mm(med.thickness), 28));
-    // 安全配置座標（床 y=-444 mm、|x|<=114, z in [56, 94]、樋 |x|<=28.2 & z<=58.3 を厳密回避）
-    const placements: readonly [number, number, number, number, number][] = [
-      // [xMm, zMm, stackLayer, tiltX, tiltZ]
-      [-92, 62, 0, 0.0, 0.0],
-      [-70, 56, 0, 0.0, 0.0],
-      [-80, 78, 0, 0.0, 0.0],
-      [-55, 76, 0, 0.0, 0.0],
-      [-46, 94, 0, 0.0, 0.0],
-      [-20, 82, 0, 0.0, 0.0],
-      [4, 86, 0, 0.0, 0.0],
-      [26, 80, 0, 0.0, 0.0],
-      [48, 72, 0, 0.0, 0.0],
-      [68, 58, 0, 0.0, 0.0],
-      [88, 66, 0, 0.0, 0.0],
-      [76, 88, 0, 0.0, 0.0],
-      [54, 94, 0, 0.0, 0.0],
-      [-104, 84, 0, 0.0, 0.0],
-      // 2 段目（重なり・わずかな傾きで本物の光沢ランダム性を演出）
-      [-82, 66, 1, 0.05, -0.06],
-      [-64, 70, 1, -0.04, 0.07],
-      [-10, 86, 1, 0.06, 0.03],
-      [18, 84, 1, -0.05, -0.04],
-      [60, 70, 1, 0.04, -0.06],
-      [80, 74, 1, -0.06, 0.05],
+    const rOuter = mm(med.diameter / 2);
+    const hHalf = mm(med.thickness / 2);
+    // 外周リム段付きのリアルパチスロメダル断面（LatheGeometry + 上面平面 UV で刻印法線が歪まない）
+    const coinProfile = [
+      new Vector2(0, -hHalf * 0.85),
+      new Vector2(rOuter * 0.86, -hHalf * 0.85),
+      new Vector2(rOuter * 0.9, -hHalf),
+      new Vector2(rOuter, -hHalf),
+      new Vector2(rOuter, hHalf),
+      new Vector2(rOuter * 0.9, hHalf),
+      new Vector2(rOuter * 0.86, hHalf * 0.85),
+      new Vector2(0, hHalf * 0.85),
+    ];
+    const medalGeom = track(new LatheGeometry(coinProfile, 30));
+    projectPlanarRadialUv(medalGeom, mm(med.diameter));
+    // 安全中心範囲: x∈[-116.5,116.5], z∈[38.5,98.5], 樋 |x|<40.7 && z<70.8 除外, 抜き穴 hypot(x-114,z-48)<27.5 除外
+    const placements: readonly [number, number, number, number, number, number][] = [
+      // [xMm, zMm, layer, rx, rz, ry]
+      [-108, 52, 0, 0, 0, 0.4],
+      [-84, 52, 0, 0, 0, 1.8],
+      [-60, 52, 0, 0, 0, 0.9],
+      [-106, 76, 0, 0, 0, 2.5],
+      [-80, 74, 0, 0, 0, 1.2],
+      [-54, 78, 0, 0, 0, 3.1],
+      [-72, 95, 0, 0, 0, 0.3],
+      [-32, 82, 0, 0, 0, 2.0],
+      [-6, 86, 0, 0, 0, 1.4],
+      [20, 82, 0, 0, 0, 2.8],
+      [-46, 94, 0, 0, 0, 0.7],
+      [54, 56, 0, 0, 0, 1.9],
+      [78, 56, 0, 0, 0, 3.5],
+      [52, 82, 0, 0, 0, 0.5],
+      [76, 82, 0, 0, 0, 2.2],
+      [100, 84, 0, 0, 0, 1.1],
+      [42, 94, 0, 0, 0, 4.0],
+      // 2 段目（重なり・わずかな傾きで金属エッジがホール光を拾う）
+      [-96, 62, 1, 0.05, -0.05, 0.6],
+      [-68, 66, 1, -0.04, 0.06, 2.4],
+      [-20, 86, 1, 0.06, 0.03, 1.3],
+      [8, 84, 1, -0.05, -0.04, 3.0],
+      [66, 68, 1, 0.04, -0.06, 0.8],
+      [88, 78, 1, -0.06, 0.05, 2.7],
+      [-56, 86, 1, 0.04, 0.04, 1.5],
     ];
     const inst = new InstancedMesh(medalGeom, mats.medalSilver, placements.length);
     inst.castShadow = true;
@@ -979,34 +1071,49 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
     const quat = new Quaternion();
     const scl = new Vector3(1, 1, 1);
     const baseY = tr.floorInnerY + med.thickness * 0.52;
-    placements.forEach(([xMm, zMm, layer, rx, rzTilt], i) => {
-      pos.set(mm(xMm), mm(baseY + layer * med.thickness * 1.04), mm(zMm));
-      quat.setFromAxisAngle(new Vector3(1, 0, 0), rx).multiply(new Quaternion().setFromAxisAngle(new Vector3(0, 0, 1), rzTilt));
+    placements.forEach(([xMm, zMm, layer, rx, rzTilt, ry], i) => {
+      pos.set(mm(xMm), mm(baseY + layer * med.thickness * 1.05), mm(zMm));
+      quat
+        .setFromAxisAngle(new Vector3(0, 1, 0), ry)
+        .multiply(new Quaternion().setFromAxisAngle(new Vector3(1, 0, 0), rx))
+        .multiply(new Quaternion().setFromAxisAngle(new Vector3(0, 0, 1), rzTilt));
       m4.compose(pos, quat, scl);
       inst.setMatrixAt(i, m4);
     });
     inst.instanceMatrix.needsUpdate = true;
     shell.add(inst);
     // 下皿内部だけをごく局所的に照らす補助光（下パネルに光斑が映り込まない距離・高さに留める）
-    const trayLight = new PointLight(0xeaf2ff, 2.4, mm(135), 1.6);
-    trayLight.position.set(mm(20), mm(tr.frontRimTopY + 14), mm(tr.innerFrontZ - 14));
+    const trayLight = new PointLight(0xeaf2ff, 2.6, mm(138), 1.6);
+    trayLight.position.set(mm(18), mm(tr.frontRimTopY + 14), mm(tr.innerFrontZ - 14));
     shell.add(trayLight);
   }
 
-  // --- リールドラム 3 本 ---------------------------------------------------
+  // --- リールドラム 3 本 ＋ 側面メカニカルフランジ -------------------------
   const drums: ReelDrum[] = [];
+  const flangeRings: Mesh[] = [];
+  const flangeGeom = track(new CylinderGeometry(1, 1, mm(1.1), 40, 1, true));
+  flangeGeom.rotateZ(Math.PI / 2);
   for (let reel = 0; reel < REEL_COUNT; reel++) {
     const drum = createReelDrum({ lookOf: options.lookOf, width: REEL_WIDTH, onChange: () => requestRender() });
     drum.object.position.set(reelX(reel), -reelSightDrop(), 0);
     scene.add(drum.object);
     drums.push(drum);
+    for (const side of [-1, 1]) {
+      const f = new Mesh(flangeGeom, mats.darkAnodized);
+      f.position.set(reelX(reel) + side * (REEL_WIDTH / 2 + mm(0.55)), -reelSightDrop(), 0);
+      f.scale.set(1, 3.16, 3.16);
+      scene.add(f);
+      flangeRings.push(f);
+    }
   }
 
   // --- 光源 -----------------------------------------------------------------
-  scene.add(new HemisphereLight(0xf6f8ff, 0x3b4052, 0.58));
+  const hemi = new HemisphereLight(0xf6f8ff, 0x3b4052, 0.58);
+  scene.add(hemi);
   const key = new DirectionalLight(0xfff4e4, 1.38);
   key.castShadow = true;
-  key.shadow.mapSize.set(2048, 2048);
+  const shadowSize = isMobileGpu ? 1024 : 2048;
+  key.shadow.mapSize.set(shadowSize, shadowSize);
   key.shadow.camera.left = -7.5;
   key.shadow.camera.right = 7.5;
   key.shadow.camera.top = 10.5;
@@ -1042,8 +1149,34 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
 
   const targetZ = () => (frames > 0 ? drumApothem(frames) : 3.16) + PANEL_Z;
 
-  const cameraGoalsFor = (mode: 'full' | 'play'): { pos: Vector3; look: Vector3 } => {
+  const applyLookForMode = (mode: CabinetCameraMode) => {
+    const focus = mode === 'focus';
+    scene.environmentIntensity = focus ? 0.44 : 0.68;
+    hemi.intensity = focus ? 0.42 : 0.58;
+    key.intensity = focus ? 0.96 : 1.38;
+    rim.intensity = focus ? 0.3 : 0.48;
+    mats.antiGlareGlass.opacity = focus ? 0.32 : 1.0;
+    artMaterial.color.setRGB(focus ? 0.68 : 1.0, focus ? 0.68 : 1.0, focus ? 0.72 : 1.0);
+    dotScreenMat.color.setRGB(focus ? 1.16 : 1.0, focus ? 1.16 : 1.0, focus ? 1.16 : 1.0);
+    dotBounce.intensity = focus ? 1.05 : 0.72;
+  };
+
+  const cameraGoalsFor = (mode: 'full' | 'play' | 'focus'): { pos: Vector3; look: Vector3 } => {
     const tz = targetZ();
+    if (mode === 'focus') {
+      const c = CABINET_SPEC.camera;
+      const vFovRad = (camera.fov * Math.PI) / 180;
+      const tanHalfV = Math.tan(vFovRad / 2);
+      const tanHalfH = tanHalfV * Math.max(camera.aspect, 0.35);
+      const boxW = mm(camera.aspect < 0.8 ? c.focusMobileWidthMm : c.focusWidthMm);
+      const boxH = mm(c.focusHeightMm);
+      const dist = Math.max(boxH / 2 / tanHalfV, boxW / 2 / tanHalfH);
+      const cy = mm(c.focusCenterYMm);
+      return {
+        pos: new Vector3(0, cy + c.focusRise, tz + dist),
+        look: new Vector3(0, cy, tz + mm(14)),
+      };
+    }
     if (mode === 'play') {
       const c = CABINET_SPEC.camera;
       return {
@@ -1094,8 +1227,22 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
       const cx = ((center.x + 1) / 2) * width;
       const cy = ((1 - center.y) / 2) * height;
       const pxPerKoma = Math.abs(edge.x - center.x) * 0.5 * width;
-      const hw = target.halfW * pxPerKoma;
-      const hh = target.halfH * pxPerKoma;
+      const rawHw = target.halfW * pxPerKoma;
+      const rawHh = target.halfH * pxPerKoma;
+      let hw = rawHw;
+      let hh = rawHh;
+      if (id === 'bet') {
+        hw = Math.max(rawHw, Math.min(26, pxPerKoma * mm(34)));
+        hh = Math.max(rawHh, Math.min(18, pxPerKoma * mm(20)));
+      } else if (id === 'lever') {
+        const minR = Math.min(22, pxPerKoma * mm(24));
+        hw = Math.max(rawHw, minR);
+        hh = Math.max(rawHh, minR);
+      } else {
+        const minR = Math.min(22, pxPerKoma * mm(34));
+        hw = Math.max(rawHw, minR);
+        hh = Math.max(rawHh, minR);
+      }
       element.style.left = `${cx - hw}px`;
       element.style.top = `${cy - hh}px`;
       element.style.width = `${hw * 2}px`;
@@ -1104,7 +1251,8 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
   };
 
   const applySize = () => {
-    const ratio = Math.min(Math.max(window.devicePixelRatio || 1, 1.5), maxPixelRatio, 4096 / Math.max(width, height));
+    const minRatio = isMobileGpu ? 1 : 1.5;
+    const ratio = Math.min(Math.max(window.devicePixelRatio || 1, minRatio), maxPixelRatio, 4096 / Math.max(width, height));
     renderer.setPixelRatio(ratio);
     renderer.setSize(width, height, false);
     composer.setPixelRatio(ratio);
@@ -1119,6 +1267,12 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
         : baseFovRad;
     camera.fov = (vFovRad * 180) / Math.PI;
     camera.updateProjectionMatrix();
+    if (cameraMode === 'focus' && !animations.has('camera')) {
+      const goal = cameraGoalsFor('focus');
+      camera.position.copy(goal.pos);
+      controls.target.copy(goal.look);
+      camera.lookAt(goal.look);
+    }
     placeAnchors();
   };
 
@@ -1159,10 +1313,12 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
     leverRingMaterial.emissiveIntensity = state.leverLit ? 2.2 : 0.08;
     coinLedMat.emissiveIntensity = state.lamps.insert && blink ? 2.6 : 0.08;
 
+    const fxBoost = cameraMode === 'focus' ? 1.18 : 1.0;
+
     // 5 ライン有効ラインランプ
     for (const jewel of paylineJewels) {
       const lit = paylineLampLit(jewel.lineGroup, state.lamps.betCount);
-      jewel.material.emissiveIntensity = lit ? 2.1 : 0.04;
+      jewel.material.emissiveIntensity = lit ? 2.1 * fxBoost : 0.04;
     }
 
     // スモーク埋込告知窓（CHANCE!）＋動的バウンス光
@@ -1186,32 +1342,59 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
         noticeHalo.color.copy(NOTICE_ON);
         noticeLight.color.copy(NOTICE_ON);
       }
-      noticeHalo.opacity = 0.22 * pulse;
-      noticeLight.intensity = 1.9 * pulse;
+      noticeHalo.opacity = Math.min(0.45, 0.22 * pulse * fxBoost);
+      noticeLight.intensity = 1.9 * pulse * fxBoost;
     }
 
-    // クラウン＆サイドプリズム電飾 + バックライト下パネル消灯演出
+    // クラウン＆サイド＆ドット液晶脇プリズム電飾 + バックライト下パネル消灯演出
     if (state.flash !== null) {
       const level = state.flash ? 3.2 : 0.04;
       mats.prismCrown.emissive.copy(TRIM_FLASH);
       mats.prismCrown.emissiveIntensity = level;
       mats.prismSide.emissive.copy(TRIM_FLASH);
       mats.prismSide.emissiveIntensity = level;
+      mats.prismDotSideL.emissive.copy(TRIM_FLASH);
+      mats.prismDotSideL.emissiveIntensity = level;
+      mats.prismDotSideR.emissive.copy(TRIM_FLASH);
+      mats.prismDotSideR.emissiveIntensity = level;
       lowerPanelMat.emissiveIntensity = state.lowerPanelOff ? 0.05 : state.flash ? 1.35 : 0.12;
     } else if (state.inBonus) {
       const wave = 0.5 + 0.5 * Math.sin(now / 220);
       mats.prismCrown.emissive.setHSL((0.02 + 0.12 * wave) % 1, 0.92, 0.5);
-      mats.prismCrown.emissiveIntensity = 1.0 + 0.75 * wave;
+      mats.prismCrown.emissiveIntensity = 1.1 + 0.8 * wave;
       mats.prismSide.emissive.setHSL((0.58 + 0.35 * (1 - wave)) % 1, 0.92, 0.52);
-      mats.prismSide.emissiveIntensity = 1.1 + 0.7 * (1 - wave);
+      mats.prismSide.emissiveIntensity = (1.2 + 0.75 * (1 - wave)) * fxBoost;
+      mats.prismDotSideL.emissive.setHSL((0.08 + 0.2 * wave) % 1, 0.95, 0.54);
+      mats.prismDotSideL.emissiveIntensity = (1.3 + 0.9 * wave) * fxBoost;
+      mats.prismDotSideR.emissive.setHSL((0.08 + 0.2 * (1 - wave)) % 1, 0.95, 0.54);
+      mats.prismDotSideR.emissiveIntensity = (1.3 + 0.9 * (1 - wave)) * fxBoost;
       lowerPanelMat.emissiveIntensity = state.lowerPanelOff ? 0.05 : 1.02 + 0.12 * wave;
+    } else if (state.notice !== 'off') {
+      const pulse = 0.5 + 0.5 * Math.sin(now / 170);
+      mats.prismCrown.emissive.copy(PRISM_CROWN_IDLE);
+      mats.prismCrown.emissiveIntensity = 0.95 + 0.45 * pulse;
+      mats.prismSide.emissive.copy(PRISM_SIDE_IDLE);
+      mats.prismSide.emissiveIntensity = (1.0 + 0.35 * pulse) * fxBoost;
+      mats.prismDotSideL.emissive.copy(NOTICE_ON);
+      mats.prismDotSideL.emissiveIntensity = 1.45 * (0.65 + 0.35 * pulse) * fxBoost;
+      mats.prismDotSideR.emissive.copy(NOTICE_ON);
+      mats.prismDotSideR.emissiveIntensity = 1.45 * (0.65 + 0.35 * (1 - pulse)) * fxBoost;
+      lowerPanelMat.emissiveIntensity = state.lowerPanelOff ? 0.05 : 0.92;
     } else {
       mats.prismCrown.emissive.copy(PRISM_CROWN_IDLE);
-      mats.prismCrown.emissiveIntensity = 0.52;
+      mats.prismCrown.emissiveIntensity = 0.72;
       mats.prismSide.emissive.copy(PRISM_SIDE_IDLE);
-      mats.prismSide.emissiveIntensity = 0.72;
+      mats.prismSide.emissiveIntensity = 0.92 * fxBoost;
+      mats.prismDotSideL.emissive.copy(PRISM_CROWN_IDLE);
+      mats.prismDotSideL.emissiveIntensity = 0.55 * fxBoost;
+      mats.prismDotSideR.emissive.copy(PRISM_CROWN_IDLE);
+      mats.prismDotSideR.emissiveIntensity = 0.55 * fxBoost;
       lowerPanelMat.emissiveIntensity = state.lowerPanelOff ? 0.05 : 0.9;
     }
+
+    // 64×18 ドット液晶フレーム更新（約 24fps）
+    const dotInput: DotLcdInput = state.dot ?? { mode: 'idle', label: 'SARUDORA A-TYPE', credit: state.credit };
+    dotLcd.update(now, dotInput);
   };
 
   const frame = (now: number) => {
@@ -1230,11 +1413,12 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
     applyState(now);
     composer.render();
 
-    if (animations.size > 0 || state.notice !== 'off' || state.inBonus) {
+    if (animations.size > 0 || state.notice !== 'off' || state.inBonus || state.dot?.mode === 'spin') {
       requestRender();
-    } else if (state.lamps.insert || state.lamps.start || state.betLit) {
+    } else {
+      // ドット液晶の待機アニメ＆点滅ランプを低負荷（約 22fps）で維持
       window.clearTimeout(blinkTimer);
-      blinkTimer = window.setTimeout(requestRender, BLINK_MS - (now % BLINK_MS) + 1);
+      blinkTimer = window.setTimeout(requestRender, 45);
     }
   };
 
@@ -1283,6 +1467,8 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
       });
       if (nextFrames !== frames) {
         frames = nextFrames;
+        const rFlange = frames > 0 ? drumApothem(frames) : 3.16;
+        for (const f of flangeRings) f.scale.set(1, rFlange, rFlange);
         applyLayout();
         placeAnchors();
       }
@@ -1298,10 +1484,20 @@ export function createCabinetView(host: HTMLElement, options: CabinetOptions): C
       state = next;
       requestRender();
     },
+    setDotRenderer(fn) {
+      dotLcd.setCustomRenderer(fn);
+      requestRender();
+    },
+    setDotFrame(pixels) {
+      dotLcd.setRawBuffer(pixels);
+      requestRender();
+    },
     setCameraMode(mode) {
       if (disposed || mode === cameraMode) return;
       cameraMode = mode;
+      applyLookForMode(mode);
       controls.enabled = mode === 'inspect';
+      canvas.style.touchAction = mode === 'inspect' ? 'none' : 'pan-y';
       if (mode === 'inspect') {
         animations.delete('camera');
         controls.target.set(0, VIEW_CENTER_Y, targetZ());

@@ -57,15 +57,27 @@ describe('筐体の寸法', () => {
 });
 
 describe('実機 A タイプ ミリ規格（475 × 810 mm）', () => {
-  it('外形幅 475 mm = 10 コマ、全高 810 mm、垂直 7 ゾーン＋上下枠が隙間・重複なく 810 mm に一致', () => {
+  it('外形幅 475 mm = 10 コマ、全高 810 mm、垂直 10 ゾーン（ドット液晶ベイ含む）が隙間・重複なく 810 mm に一致', () => {
     expect(CABINET_SPEC.outer.width).toBe(475);
     expect(CABINET_SPEC.outer.height).toBe(810);
+    expect(CABINET_SPEC.zones.length).toBe(10);
+    expect(CABINET_SPEC.zones.some((z) => z.id === 'dotLcdBay')).toBe(true);
     expect(mm(475)).toBeCloseTo(10, 12);
     expect(mm(MM_PER_KOMA)).toBeCloseTo(1, 12);
     const check = validateCabinetZones(CABINET_SPEC);
     expect(check.errors).toEqual([]);
     expect(check.ok).toBe(true);
     expect(check.totalHeightMm).toBeCloseTo(810, 9);
+  });
+
+  it('ドット液晶開口は 64×18 正方ドット比（約 3.56:1）に合致し、左右サブレンズと干渉しない', () => {
+    const lcd = CABINET_SPEC.dotLcdBay;
+    expect(lcd.logicalWidth).toBe(64);
+    expect(lcd.logicalHeight).toBe(18);
+    expect(lcd.lcdWidth / lcd.lcdHeight).toBeCloseTo(lcd.logicalWidth / lcd.logicalHeight, 1);
+    const lcdHalf = lcd.lcdWidth / 2;
+    const sideInner = lcd.sideLensCenterX - lcd.sideLensWidth / 2;
+    expect(sideInner).toBeGreaterThan(lcdHalf + 15);
   });
 
   it('上部パネルは元絵 560×266 のアスペクト比を歪みゼロで保つ', () => {
@@ -88,8 +100,16 @@ describe('実機 A タイプ ミリ規格（475 × 810 mm）', () => {
     expect(paylineLampLit(3, 3)).toBe(true);
   });
 
-  it('カメラモードは full / play / inspect の 3 種を定義する', () => {
-    expect(CAMERA_MODES).toEqual(['full', 'play', 'inspect']);
+  it('カメラモードは full / play / focus / inspect の 4 種を定義する', () => {
+    expect(CAMERA_MODES).toEqual(['full', 'play', 'focus', 'inspect']);
+  });
+
+  it('プレイ特化モードの寸法・目線設定がドット液晶〜7セグ・告知窓を正面寄りで収める', () => {
+    const c = CABINET_SPEC.camera;
+    expect(c.focusWidthMm).toBeGreaterThanOrEqual(400);
+    expect(c.focusMobileWidthMm).toBeGreaterThanOrEqual(390);
+    expect(c.focusHeightMm).toBeGreaterThanOrEqual(280);
+    expect(c.focusRise).toBeLessThan(CAMERA_RISE);
   });
 });
 

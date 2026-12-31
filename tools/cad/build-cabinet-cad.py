@@ -21,12 +21,15 @@ CAD は mm で組み、書き出し時に meta.mmPerKoma で割って koma 単�
 - 「取付基準面」DATUM = 化粧板の裏 (reelZone.frontZ - 2 = 24 mm)。扉に載る部品は
   すべてこの面に着座させ、同一平面の重なり（Z ファイティング）を作らない。
 - spec に無い値は面取り・板厚などの意匠寸法だけで、使う場所の近くに置く。
+- 画面・リール・ボタン・メダルなど Three.js が置く物の空間と、v2 で足した部品どうしの
+  食い込みは末尾の監査で毎回確かめる。取付座標と spec の外形を超える寸法も一覧で出す。
 - 法線は B-rep 面の解析法線。平面は完全にフラット、フィレットは接線連続のまま滑らか。
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import struct
@@ -42,6 +45,7 @@ from build123d import (
     Axis,
     Box,
     Circle,
+    Cone,
     Cylinder,
     Edge,
     Face,
@@ -51,8 +55,10 @@ from build123d import (
     Polyline,
     Pos,
     RectangleRounded,
+    RegularPolygon,
     Rot,
     Sphere,
+    Torus,
     Vector,
     Wire,
     chamfer,
@@ -76,6 +82,7 @@ MM = S["meta"]["mmPerKoma"]
 OUTER, DOOR, REELS = S["outer"], S["door"], S["reels"]
 CANOPY, UPPER, REELZ = S["topCanopy"], S["upperPanel"], S["reelZone"]
 VISOR, DECK, LOWER, TRAY = S["displayVisor"], S["controlDeck"], S["lowerPanel"], S["lowerTray"]
+DOT = S["dotLcdBay"]
 ZONE = {z["id"]: z for z in S["zones"]}
 
 # 扉部品の取付基準面。化粧板平面 (26 mm) の 2 mm 裏
@@ -97,6 +104,10 @@ coin_slot_tower coin_slot_slit coin_return_bezel coin_return_btn
 door_key_bezel door_key_cylinder
 lower_panel_bezel lower_tray_body lower_tray_chrome_rail
 payout_chute_housing payout_chute_ramp coin_drain_lever
+dot_lcd_housing dot_lcd_hood dot_lcd_chrome_bezel
+dot_lcd_side_bezel_L dot_lcd_side_bezel_R dot_lcd_side_lens_L dot_lcd_side_lens_R
+door_side_chrome_L door_side_chrome_R
+payout_chute_flapper ashtray_housing ashtray_lid spec_plate_bezel
 """.split()
 
 NODES: dict[str, list] = {}
@@ -157,6 +168,12 @@ def prism_y(points_xz, y0, y1, radii=None) -> Part:
     """[x, z] 断面を Y 方向へ押し出す"""
     face = rounded_face(points_xz, radii, lambda p: (p[0], y0, p[1]))
     return Part(extrude(face, y1 - y0, dir=(0, 1, 0)).wrapped)
+
+
+def prism_z(points_xy, z0, z1, radii=None) -> Part:
+    """[x, y] 断面を Z 方向へ押し出す"""
+    face = rounded_face(points_xy, radii, lambda p: (p[0], p[1], z0))
+    return Part(extrude(face, z1 - z0, dir=(0, 0, 1)).wrapped)
 
 
 def plan_block(hw, z0, z1, r, y0, y1) -> Part:
@@ -304,6 +321,12 @@ def build_chassis() -> None:
     cw, ch = chute["width"] / 2 + CHUTE_WALL, chute["height"] / 2 + CHUTE_WALL
     body -= box(chute["x"] - cw, chute["x"] + cw, chute["y"] - ch, chute["y"] + ch, zb - 1, DATUM + 1)
 
+    # ドット液晶の画面は取付基準面より奥にあるので、フードごと沈む座ぐりを掘る（貫通はさせない）
+    hx, hy = hood_half()
+    body -= box(-hx - 0.2, hx + 0.2, DOT["centerY"] - hy - 0.2, DOT["centerY"] + hy + 0.2, HOOD_BACK_Z - 0.2, DATUM + 1)
+    # 灰皿の埋め込み
+    body -= ashtray_recess()
+
     # 上下パネル両脇の化粧ウイング（額縁と柱の間の平地を埋める段付き凸面）
     def wing(x0, x1, y0, y1, z1):
         w, h, cx, cy = x1 - x0, y1 - y0, (x0 + x1) / 2, (y0 + y1) / 2
@@ -321,7 +344,7 @@ def build_chassis() -> None:
         return raised
 
     ub = UPPER["artWidth"] / 2 + UPPER_BORDER
-    up = wing(ub + 2, inner - 1.2, REELZ["yTop"] + 2, canopy_y - 2, DATUM + 4)
+    up = wing(ub + 2, inner - 1.2, UPPER_ZONE["yBot"] + 2, canopy_y - 2, DATUM + 4)
     lb = LOWER["width"] / 2 + LOWER_BORDER
     low = wing(lb + 2, inner - 1.2, LOWER["yBot"] + 2, LOWER["yTop"] - 2, DATUM + 4)
     for w in (up, low):
@@ -332,49 +355,86 @@ def build_chassis() -> None:
 def build_pillars(deck_body) -> None:
     xi, xo = DOOR["pillarInnerX"], DOOR["pillarOuterX"]
     y0, y1, zb = DOOR["bottomY"], CANOPY["yBot"], DOOR["chassisBackZ"]
-    # 多段の丸み: 内側段 → 主稜 → 外側段 → 側面
+    # 内側の棚 → 主稜 → 外側の棚 → 側面。両脇の棚にはクロムモールが載る
     prof = [
-        (xi, zb), (xi, 28.0), (xi + 3.2, 28.0), (xi + 5.4, PILLAR_Z), (xo - 5.0, PILLAR_Z),
-        (xo - 3.2, 30.4), (xo - 1.4, 30.4), (xo, 28.0), (xo, zb),
+        (xi, zb), (xi, MOLD_IN_Z), (xi + 3.2, MOLD_IN_Z), (xi + 5.4, PILLAR_Z), (xo - 5.0, PILLAR_Z),
+        (xo - 3.4, MOLD_OUT_Z), (xo, MOLD_OUT_Z), (xo, zb),
     ]
-    pillar = prism_y(prof, y0, y1, [0, 1.0, 0.8, 1.6, 1.8, 0.6, 1.2, 1.6, 0])
+    pillar = prism_y(prof, y0, y1, [0, 0.3, 0.3, 1.6, 1.4, 0.3, 0.8, 0])
 
     # サイドプリズムの嵌まる溝
     cx, w = DOOR["sidePrismCenterX"], DOOR["sidePrismWidth"] + 0.8
     ya, yb = DOOR["sidePrismYBot"], DOOR["sidePrismYTop"]
     pillar -= box(cx - w / 2, cx + w / 2, ya - 0.4, yb + 0.4, PRISM_SEAT_Z, PILLAR_Z + 5)
 
-    # 下部スピーカーの額縁を避ける（0.8 mm の見切り）
+    # 下部スピーカーと灰皿 / 仕様銘板の額縁を避ける（0.8 mm の見切り）
     pillar -= rrect(
         TRAY["speakerCenterX"], TRAY["speakerY"],
         TRAY["speakerWidth"] + 1.6, TRAY["speakerHeight"] + 1.6, LOW_SPK_R + 0.8, DATUM, 60,
     )
+    at = TRAY["ashtray"]
+    pillar -= rrect(at["x"], at["y"], at["width"] + 1.6, at["height"] + 1.6, PLATE_R + 0.8, DATUM, 60)
     # 操作部と重なる部分は操作部に譲る（側面が同一平面で重ならない）
     right = pillar - deck_body
-    node("door_side_pillar_R", right)
+    node("door_side_pillar_R", right - ashtray_recess())
     node("door_side_pillar_L", mirror_x(right))
+    build_side_chrome(deck_body, at)
 
-    # 縦プリズム: 稜線断面 + 横 V 溝 = ひし形カット
+    # 縦プリズム: 稜線断面を LED 室ごとに深い仕切り溝で割り、室内は横 V 溝 + 中央の広い反射谷
+    apex = PILLAR_Z + 5.0
     ridge = prism_y(
         [
             (cx - 4.5, PRISM_SEAT_Z), (cx + 4.5, PRISM_SEAT_Z), (cx + 4.5, PILLAR_Z + 0.8),
-            (cx + 0.5, PILLAR_Z + 5.0), (cx - 0.5, PILLAR_Z + 5.0), (cx - 4.5, PILLAR_Z + 0.8),
+            (cx + 0.5, apex), (cx - 0.5, apex), (cx - 4.5, PILLAR_Z + 0.8),
         ],
         ya, yb,
     )
-    n = round((yb - ya) / 7.5)
+    per = 6
+    n = SIDE_CHAMBERS * per
     pitch = (yb - ya) / n
-    apex = PILLAR_Z + 5.0
-    grooves = [
-        prism_x(
-            [(apex - 3.4, y), (apex + 0.4, y - pitch / 2 + 0.15), (apex + 0.4, y + pitch / 2 - 0.15)],
-            cx - 8, cx + 8,
-        )
-        for y in (ya + pitch * i for i in range(n + 1))
-    ]
-    lens = Part(ridge.cut(*[g.solid() for g in grooves]).wrapped)
+    tools = []
+    for i in range(n + 1):
+        y = ya + pitch * i
+        depth, half = (3.4, pitch / 2 - 0.15)
+        if i % per == 0:
+            depth, half = apex - PRISM_SEAT_Z - 1.6, 2.6
+        elif i % per == per // 2:
+            depth, half = 5.8, pitch * 0.8
+        tools.append(prism_x([(apex - depth, y), (apex + 0.4, y - half), (apex + 0.4, y + half)], cx - 8, cx + 8))
+    lens = Part(ridge.cut(*[t.solid() for t in tools]).wrapped)
     node("side_prism_lens_R", lens)
     node("side_prism_lens_L", mirror_x(lens))
+
+
+def build_side_chrome(deck_body, at) -> None:
+    """柱の両肩を走る細いクロムモール。操作部・蝶番・下部の額縁では途切れる"""
+    xi, xo = DOOR["pillarInnerX"], DOOR["pillarOuterX"]
+    lo, hi = DOOR["bottomY"] + 4.5, DOOR["topY"] - 4.5
+    top = CANOPY["yBot"] - 0.4
+
+    def bead(x0, x1, z0, z1, y0, y1):
+        r = (x1 - x0) / 2 - 0.15
+        return prism_y([(x0, z0), (x1, z0), (x1, z1), (x0, z1)], y0, y1, [0, 0, r, r])
+
+    outer = bead(xo - 3.0, xo - 0.2, MOLD_OUT_Z, MOLD_OUT_Z + 3.2, lo, top)
+    inner = bead(xi + 0.3, xi + 3.0, MOLD_IN_Z, MOLD_IN_Z + 3.0, at["y"] + at["height"] / 2 + 1.4, top)
+    # キャノピーの角はその場で面が前へ出るので、同じ見付けのモールを角の切り欠きへ嵌める
+    x0, z0, cy0, cy1 = canopy_corner_notch()
+    cap = bead(x0 + 0.1, xo, z0, CANOPY["frontZ"] + 0.5, cy0 + 0.2, min(cy1 - 0.2, hi))
+    gap = Part(deck_body.wrapped)
+    outer, inner = outer - gap, inner - gap
+    node("door_side_chrome_R", outer, inner, cap)
+    hinge = [box(-xo - 5, -xo + 6, y - 26.0, y + 26.0, 0, 60) for y in DOOR["hingeYs"]]
+    left = mirror_x(outer)
+    for h in hinge:
+        left = left - h
+    node("door_side_chrome_L", left, mirror_x(inner), mirror_x(cap))
+
+
+def canopy_corner_notch():
+    """キャノピー前面の外角に掘るモール溝 (x0, z0, y0, y1)"""
+    fy0, fy1 = canopy_face()
+    return DOOR["pillarOuterX"] - 2.8, CANOPY["frontZ"] - 3.2, fy0 + 0.4, fy1 - 0.4
 
 
 def build_hinges() -> None:
@@ -389,7 +449,7 @@ def build_hinges() -> None:
             circ = [e for e in barrel.edges() if e.geom_type == GeomType.CIRCLE]
             parts.append(chamfer(circ, 0.7))
         pin = Pos(xc, y, zc) * Rot(-90, 0, 0) * Cylinder(2.3, 50.4)
-        parts.append(fillet([e for e in pin.edges() if e.geom_type == GeomType.CIRCLE], 1.1))
+        parts.append(chamfer([e for e in pin.edges() if e.geom_type == GeomType.CIRCLE], 0.9))
     body = parts[0]
     for p in parts[1:]:
         body = body + p
@@ -400,37 +460,85 @@ def build_hinges() -> None:
 # 上部キャノピー
 
 
-def diamond_lens(cx, cy, w, h, z_seat, z_top, bevel=3.4, pitch=7.2, depth=2.7):
-    """周囲を斜めに落とした板へ ±45° の V 溝を切ったダイヤカットレンズ"""
-    block = box(cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2, z_seat, z_top)
-    block = chamfer(edges_at_z(block, z_top), bevel)
+def core_pit(cx, cy, z_top, r, depth, sides=8) -> Part:
+    """LED 直上の反射すり鉢（多角錐）。面数を抑え、縁を z_top より上へ逃がして共面を避ける"""
+    k = (r - 0.5) / depth
+    rot = 180 / sides
+    return Part(loft([
+        Pos(cx, cy, z_top - depth) * Rot(0, 0, rot) * RegularPolygon(0.5, sides),
+        Pos(cx, cy, z_top + 0.6) * Rot(0, 0, rot) * RegularPolygon(r + 0.6 * k, sides),
+    ], ruled=True).wrapped)
+
+
+def diamond_grooves(cx, cy, w, h, z_top, pitch, depth):
+    """±45° の V 溝を切る工具の束"""
     reach = (w + h) / 2 + pitch
     k = int(reach / math.sqrt(2) // pitch) + 1
     half = pitch / 2 - 0.1
     tools = []
     for sign in (1, -1):
         for i in range(-k, k + 1):
-            g = prism_x(
-                [(-depth, 0.0), (0.4, -half), (0.4, half)], -reach, reach
-            )
+            g = prism_x([(-depth, 0.0), (0.4, -half), (0.4, half)], -reach, reach)
             tools.append(
                 (Pos(cx, cy, z_top) * Rot(0, 0, 45 * sign) * Pos(0, (i + 0.5) * pitch, 0) * g).solid()
             )
-    return Part(block.cut(*tools).wrapped)
+    return tools
+
+
+def diamond_lens(cx, cy, w, h, z_seat, z_top, bevel=3.4, pitch=7.2, depth=2.7):
+    """周囲を斜めに落とした板へ ±45° の V 溝を切ったダイヤカットレンズ"""
+    block = box(cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2, z_seat, z_top)
+    block = chamfer(edges_at_z(block, z_top), bevel)
+    return Part(block.cut(*diamond_grooves(cx, cy, w, h, z_top, pitch, depth)).wrapped)
+
+
+def chamber_lens(cx, cy, w, h, n, z_seat, z_slab, z_top, *, draft, bevel, across, depth, core_r, core_d):
+    """横に n 室並ぶレンズ。室の間は台座 z_slab まで落ちる V 字の仕切り溝、室の中央に反射すり鉢。
+    across = 1 室の幅に並ぶ菱形の数（奇数なら菱形の頂点が室の中心 = すり鉢の真上に来る）
+    """
+    y0, y1, seg = cy - h / 2, cy + h / 2, w / n
+    pitch = seg / across / math.sqrt(2)
+    lens = box(cx - w / 2, cx + w / 2, y0, y1, z_seat, z_slab)
+    for i in range(n):
+        c = cx + (i - (n - 1) / 2) * seg
+        a, b = c - seg / 2 + 0.2, c + seg / 2 - 0.2
+        block = prism_y([(a, z_slab - 0.5), (b, z_slab - 0.5), (b, z_slab + 0.4), (b - draft, z_top),
+                         (a + draft, z_top), (a, z_slab + 0.4)], y0, y1)
+        block = block & prism_x([(z_slab - 1, y0), (z_top - bevel, y0), (z_top, y0 + bevel), (z_top, y1 - bevel),
+                                 (z_top - bevel, y1), (z_slab - 1, y1)], a - 1, b + 1)
+        tools = diamond_grooves(c, cy, seg, h, z_top, pitch, depth)
+        tools.append(core_pit(c, cy, z_top, core_r, core_d).solid())
+        lens = lens + Part(block.cut(*tools).wrapped)
+    return lens
+
+
+def canopy_top() -> float:
+    """箱の上枠との見切り隙間を保つため、キャノピーの上端は zone ではなく扉上端で止める"""
+    return min(CANOPY["yTop"], DOOR["topY"])
+
+
+def canopy_face():
+    """キャノピー前面の平らな帯 (y 下, y 上)。スピーカー・プリズム額縁の座より 0.6 mm 広い"""
+    need = max(CANOPY["speakerHeight"] / 2, CANOPY["centerPrismHeight"] / 2 + 3.0) + 0.6
+    return CANOPY["centerY"] - need, CANOPY["centerY"] + need
 
 
 def build_canopy() -> None:
     hw = DOOR["pillarOuterX"]
-    # 箱の上枠との見切り隙間を保つため、上端は扉上端で止める（zone の 328 ではなく 325.5）
-    y0, y1, zf, cy = CANOPY["yBot"], min(CANOPY["yTop"], DOOR["topY"]), CANOPY["frontZ"], CANOPY["centerY"]
-    fy0, fy1 = cy - 19.6, cy + 19.6
+    y0, y1, zf, cy = CANOPY["yBot"], canopy_top(), CANOPY["frontZ"], CANOPY["centerY"]
+    fy0, fy1 = canopy_face()
+    lo, hi = fy0 - y0, y1 - fy1  # 前面から上下端までの落ち込み高さ
+    assert lo > 2 and hi > 2, "canopy face does not fit its zone"
     prof = [
-        (DATUM, y0), (zf - 11.5, y0), (zf - 6.5, y0 + 2.4), (zf - 5.2, y0 + 5.2), (zf - 1.6, y0 + 6.2),
-        (zf, fy0), (zf, fy1), (zf - 1.6, y1 - 4.6), (zf - 5.0, y1 - 3.8), (zf - 6.4, y1 - 1.6),
-        (zf - 11.0, y1), (DATUM, y1),
+        (DATUM, y0), (zf - 11.5, y0), (zf - 6.5, y0 + 0.26 * lo), (zf - 5.2, y0 + 0.55 * lo),
+        (zf - 1.6, y0 + 0.68 * lo), (zf, fy0), (zf, fy1), (zf - 1.6, y1 - 0.66 * hi), (zf - 5.0, y1 - 0.54 * hi),
+        (zf - 6.4, y1 - 0.24 * hi), (zf - 11.0, y1), (DATUM, y1),
     ]
-    body = prism_x(prof, -hw, hw, [0, 1.5, 1.2, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 1.2, 1.5, 0])
+    body = prism_x(prof, -hw, hw, [0, 1.5, 0.8, 0.5, 0.5, 0.6, 0.6, 0.5, 0.4, 0.5, 1.5, 0])
     body = body & plan_block(hw, DATUM - 1, zf, 3.0, y0 - 1, y1 + 1)
+    nx, nz, ny0, ny1 = canopy_corner_notch()
+    for a, b in ((nx, hw + 5), (-hw - 5, -nx)):
+        body -= box(a, b, ny0, ny1, nz, zf + 5)
 
     seat = zf - 8.0
     cw, ch = CANOPY["centerPrismWidth"], CANOPY["centerPrismHeight"]
@@ -451,11 +559,9 @@ def build_canopy() -> None:
         trims.append(ring(s * kx, cy, kw, kh, 1.5, 3.0, zf, zf + 2.6, r_out=1.6, f_out=0.7, c_in=0.4))
     node("top_canopy_chrome_trim", *trims)
 
-    n = CANOPY["centerPrismSegments"]
-    seg = cw / n
-    node("crown_prism_lens_C", *[
-        diamond_lens((i - (n - 1) / 2) * seg, cy, seg - 0.8, ch - 0.6, seat, zf + 5.0) for i in range(n)
-    ])
+    node("crown_prism_lens_C", chamber_lens(
+        0, cy, cw - 0.8, ch - 0.6, CANOPY["centerPrismSegments"], seat, seat + 2.4, zf + 5.0,
+        draft=3.0, bevel=3.4, across=3, depth=3.4, core_r=5.4, core_d=6.6))
     corner = diamond_lens(kx, cy, kw - 0.6, kh - 0.6, seat, zf + 4.4, bevel=2.6, pitch=6.0, depth=2.3)
     node("crown_prism_lens_R", corner)
     node("crown_prism_lens_L", mirror_x(corner))
@@ -512,6 +618,68 @@ def build_panels() -> None:
     node("notice_lamp_bezel", ring(
         nw["x"], nw["y"], nw["width"], nw["height"], 3.2, 3.2, DATUM, nw["frontZ"] + 3.4,
         r_out=3.2, f_out=1.2, c_in=0.8))
+
+
+def hood_half():
+    """フード外形の半幅・半高"""
+    grow = HOOD_FLARE[1] + HOOD_WALL
+    return DOT["lcdWidth"] / 2 + grow, DOT["lcdHeight"] / 2 + grow
+
+
+def build_dot_lcd() -> None:
+    cy, y0, y1, zf = DOT["centerY"], DOT["yBot"], DOT["yTop"], DOT["hoodFrontZ"]
+    lw, lh = DOT["lcdWidth"] / 2, DOT["lcdHeight"] / 2
+    sx, sw, sh = DOT["sideLensCenterX"], DOT["sideLensWidth"], DOT["sideLensHeight"]
+    fh = REELZ["faceHalfWidth"]
+    hx, hy = hood_half()
+
+    # フード: 画面の裏へ回る底板 + 二段で開く斜面。画面・ガラスの 136x38 には一切かからない
+    mid = DOT["glassZ"] - 0.6
+    floor = DOT["screenZ"] - 0.4
+    f1, f2 = HOOD_FLARE
+    slope = (f2 - f1) / (zf - mid)
+
+    def rect(k, z):
+        w, h = lw + k, lh + k
+        return Face(Wire(Polyline((-w, cy - h, z), (w, cy - h, z), (w, cy + h, z), (-w, cy + h, z), close=True).edges()))
+
+    hood = box(-hx, hx, cy - hy, cy + hy, HOOD_BACK_Z, zf)
+    hood -= loft([rect(0.0, floor), rect(f1, mid), rect(f2 + slope, zf + 1)], ruled=True)
+    node("dot_lcd_hood", hood)
+
+    # 全幅カバー。上下は面取り、レンズと液晶の間・両端には沈んだフィン窓
+    body = prism_x([(DATUM, y0), (zf - 1.4, y0), (zf, y0 + 1.0), (zf, y1 - 1.0), (zf - 1.4, y1), (DATUM, y1)], -fh, fh)
+    cb, sb = 4.0, 3.5  # 液晶枠・レンズ枠の見付け
+    chrome_w, chrome_h = 2 * (lw + f2 + 0.2), 2 * (lh + f2 + 0.2)
+    in0, in1 = chrome_w / 2 + cb + 3.0, sx - sw / 2 - sb - 3.0
+    out0, out1 = sx + sw / 2 + sb + 4.0, fh - 4.0
+    for x0, x1, h, n in ((in0, in1, 36.0, 6), (out0, out1, 40.0, 7)):
+        for s in (-1, 1):
+            c, w = s * (x0 + x1) / 2, x1 - x0
+            sunk = rrect(c, cy, w, h, 2.5, zf - 1.5, zf + 1)
+            sunk = chamfer(edges_at_z(sunk, zf - 1.5), 0.6)
+            body -= sunk
+            pitch = (h - 4.0) / n
+            for i in range(n):
+                y = cy + (i - (n - 1) / 2) * pitch
+                # 上面が奥へ倒れた羽板
+                body += prism_x([(zf - 2.0, y - pitch * 0.32), (zf - 0.3, y - pitch * 0.32),
+                                 (zf - 0.3, y - pitch * 0.12), (zf - 1.5, y + pitch * 0.32), (zf - 2.0, y + pitch * 0.32)],
+                                c - w / 2 + 2.0, c + w / 2 - 2.0)
+    body -= box(-hx - 0.15, hx + 0.15, cy - hy - 0.15, cy + hy + 0.15, 0, 60)
+    for s in (-1, 1):
+        body -= box(s * sx - sw / 2, s * sx + sw / 2, cy - sh / 2, cy + sh / 2, 0, 60)
+    node("dot_lcd_housing", body)
+
+    node("dot_lcd_chrome_bezel", ring(0, cy, chrome_w, chrome_h, cb, cb, zf, DOT_CHROME_Z,
+                                      r_out=3.0, f_out=0.9, c_in=0.7, step=(0.6, zf + 1.1)))
+    bezel = ring(sx, cy, sw, sh, sb, sb, zf, zf + 2.2, r_out=2.6, f_out=0.8, c_in=0.6, step=(0.6, zf + 1.0))
+    node("dot_lcd_side_bezel_R", bezel)
+    node("dot_lcd_side_bezel_L", mirror_x(bezel))
+    lens = chamber_lens(sx, cy, sw - 0.6, sh - 0.6, DOT_LENS_CHAMBERS, DATUM, DATUM + 1.6, zf + 3.2,
+                        draft=2.0, bevel=2.8, across=1, depth=3.6, core_r=4.8, core_d=4.4)
+    node("dot_lcd_side_lens_R", lens)
+    node("dot_lcd_side_lens_L", mirror_x(lens))
 
 
 def build_reel_window() -> None:
@@ -587,10 +755,21 @@ def build_deck():
     low = rrect(0, 0, w, d, 6.0, -1.0, STOP_SEAT)
     high = rrect(0, 0, w - 9, d - 7, 4.0, STOP_SEAT - 0.5, STOP_TOP)
     high = chamfer(edges_at_z(high, STOP_TOP), 0.6)
+    # ボタンの間は指が落ち着く浅い波形（最深 0.55 mm）、座の周りは面取りした環を立てる
+    xs, seat_r = sb["xs"], sb["outerDiameter"] / 2 + 1.0
+    scoop_r = 95.0
+    for x in ((p + q) / 2 for p, q in zip(xs, xs[1:])):
+        high -= Pos(x, 0, STOP_TOP - 0.55 + scoop_r) * Rot(90, 0, 0) * Cylinder(scoop_r, d + 10)
     plate = low + high
-    for x in sb["xs"]:
+    for x in xs:
+        collar = Pos(x, 0, STOP_SEAT - 0.5) * Cylinder(
+            seat_r + 1.9, STOP_RING - STOP_SEAT + 0.5, align=(Align.CENTER, Align.CENTER, Align.MIN))
+        plate += chamfer(edges_at_z(collar, STOP_RING), 0.5)
+    for x in xs:
         plate -= Pos(x, 0, STOP_SEAT) * Cylinder(
-            sb["outerDiameter"] / 2 + 1.0, 5, align=(Align.CENTER, Align.CENTER, Align.MIN))
+            seat_r, 5, align=(Align.CENTER, Align.CENTER, Align.MIN))
+        plate -= Pos(x, 0, STOP_RING - 0.6) * Cone(
+            seat_r, seat_r + 0.9, 0.9, align=(Align.CENTER, Align.CENTER, Align.MIN))
     node("stop_console_plate", fr.location * plate)
     rim = ring(0, 0, w, d, 3.0, 3.0, -1.0, STOP_TOP + 0.7, r_in=6.0, r_out=9.0, f_out=1.4, c_in=0.6)
     node("stop_console_rim", fr.location * rim)
@@ -612,7 +791,25 @@ def build_coin_hardware(a, b, f) -> None:
     ], ruled=True).wrapped)
     tower = fillet(edges_at_z(tower, top), 1.8)
     liner_w, liner_l = sw + 3.2, sl + 3.0
-    body = flange + tower - rrect(0, 0, liner_w, liner_l, 1.4, top - 15, top + 5)
+    # 投入口の右手前へ開く樋形の受け皿。円環で抉るので、手前で寝たメダルが溝に沿って立つ
+    y0 = -d / 2 - 4
+    pad = prism_z([(6, -12), (12.5, y0), (SCOOP_X1, y0), (SCOOP_X1, 11.5), (6, 11.5)], -1.0, top, [4, 5, 12, 11, 0])
+    body = flange + tower + pad
+    body -= Pos(24.8, -20, SCOOP_FLOOR + 50) * Rot(0, 0, 12) * Rot(0, 90, 0) * Torus(33, 17)
+    rim = [
+        e for e in body.edges()
+        if e.bounding_box().min.X > 11 and e.bounding_box().min.Z > 4.0 and e.geom_type != GeomType.LINE
+    ]
+    body = soften(body, rim, (1.0, 0.7, 0.45), "coin_slot_tower scoop rim")
+    # 左の背当て: 溝の外で立ち上がり、メダルと同じ弧で手前へ巻く
+    fin = Pos(54.6, 0, 18) * (Cylinder(62.4, 14, align=(Align.CENTER, Align.CENTER, Align.MIN))
+                              - Cylinder(60.0, 40))
+    fin = fin & box(-12, 4, -15, 15, 18, 40) & (Pos(0, 0, 13.5) * Rot(0, 90, 0) * Cylinder(17, 60))
+    fin = Part(fin.wrapped)
+    crest = [e for e in fin.edges() if e.center().Z > 23 and e.length > 12]
+    fin = soften(fin, crest, (0.8, 0.5, 0.3), "coin_slot_tower guide fin")
+    body = body + fin
+    body -= rrect(0, 0, liner_w, liner_l, 1.4, top - 15, top + 5)
     node("coin_slot_tower", fr.location * body)
     liner = rrect(0, 0, liner_w, liner_l, 1.4, top - 15, top + 0.7)
     liner -= box(-sw / 2, sw / 2, -sl / 2, sl / 2, top - 13, top + 5)
@@ -692,22 +889,40 @@ def build_tray() -> None:
     body = body + back
 
     # 滑り止め: 床面 yf を基準に溝だけを彫る（リブの頂点 = floorInnerY）
+    hx, hz, hr = DRAIN_HOLE
     n = 19
     for i in range(n):
         x = (i - (n - 1) / 2) * 12.0
-        body -= box(x - 1.5, x + 1.5, yf - 0.8, yf + 0.5, zb + 40, zi - 14)
+        # 樋の下とメダル抜き穴の列は、その手前から彫り始める
+        blocked = abs(x - ch["x"]) < ch["width"] / 2 + 2 or x + 1.5 > hx - hr - DRAIN_LEAD
+        body -= box(x - 1.5, x + 1.5, yf - 0.8, yf + 0.5, zb + (40 if blocked else 12), zi - 14)
+
+    # メダル抜き穴: 皿もみ + 止まり穴。底にシャッター板の合わせ目を残す（抜きレバーと連動する意匠）
+    down = Plane((hx, yf, hz), x_dir=(1, 0, 0), z_dir=(0, -1, 0))
+    up = (Align.CENTER, Align.CENTER, Align.MIN)
+    hole = Pos(0, 0, -0.5) * Cylinder(hr, 0.5 + DRAIN_DEPTH, align=up)
+    hole += Pos(0, 0, -0.5) * Cone(hr + DRAIN_LEAD * 1.5, hr, 1.5, align=up)
+    hole += box(-1.0, 1.0, -hr + 1.5, hr - 1.5, DRAIN_DEPTH - 0.5, DRAIN_DEPTH + 0.8)
+    body -= down.location * hole
     node("lower_tray_body", body)
 
-    # 前面〜両角を包むクロムの当て
+    # 前面〜両角を包むクロムの当て。中央は指を掛けるために上辺がなだらかに沈む
     ry, rh, proud = (rim + yb) / 2 + 11.0, 10.0, 3.2
-    rail = plan_block(ow + proud, 46, zf + proud, corner + proud, ry - rh / 2, ry + rh / 2)
-    rail -= plan_block(ow - 2, 40, zf - 2, corner - 2, ry - rh, ry + rh)
-    outer_edges = [
-        e for e in rail.edges()
-        if (abs(e.center().Y - ry) > rh / 2 - 0.01)
-        and max(abs(e.position_at(0.5).X) - (ow + 0.5), e.position_at(0.5).Z - (zf + 0.5)) > 0
-        or (e.geom_type == GeomType.CIRCLE and e.radius > corner)
-    ]
+    y_lo, y_hi, dip = ry - rh / 2, ry + rh / 2, 3.6
+    rail = plan_block(ow + proud, 46, zf + proud, corner + proud, y_lo - 3, y_hi + 3)
+    rail -= plan_block(ow - 2, 40, zf - 2, corner - 2, y_lo - 5, y_hi + 5)
+    far = ow + 20
+    rail = rail & prism_z(
+        [(-far, y_lo), (far, y_lo), (far, y_hi), (58, y_hi), (26, y_hi - dip), (-26, y_hi - dip), (-58, y_hi), (-far, y_hi)],
+        0, zf + 40, [0, 0, 0, 230, 230, 230, 230, 0])
+    rail = Part(rail.wrapped)
+
+    def outside(p):
+        """皿の平面形から外へ 0.5 mm 以上出た点か"""
+        dx, dz = abs(p.X) - (ow - corner), p.Z - (zf - corner)
+        return (math.hypot(dx, dz) if dx > 0 and dz > 0 else max(dx, dz)) > corner + 0.5
+
+    outer_edges = [e for e in rail.edges() if abs(e.tangent_at(0.5).Y) < 0.9 and outside(e.position_at(0.5))]
     rail = soften(rail, outer_edges, (2.4, 1.8, 1.0), "lower_tray_chrome_rail")
     node("lower_tray_chrome_rail", rail)
 
@@ -715,6 +930,9 @@ def build_tray() -> None:
     build_drain_lever(ow)
     speaker("lower", TRAY["speakerCenterX"], TRAY["speakerY"], TRAY["speakerWidth"], TRAY["speakerHeight"],
             DATUM, DATUM + 8.6, DATUM + 0.5, DATUM + 5.6, 5.0, LOW_SPK_R)
+    build_flapper(ch, zb)
+    build_ashtray()
+    build_spec_plate()
 
 
 def build_chute(ch, floor_y, zb) -> None:
@@ -743,6 +961,71 @@ def build_chute(ch, floor_y, zb) -> None:
     node("payout_chute_ramp", ramp)
 
 
+def flapper_frame(ch, zb) -> Plane:
+    """蝶番軸を原点に、局所 y=板に沿って上、局所 z=皿側。下端が手前へ FLAP_DEG 振れて止まる"""
+    t = math.radians(FLAP_DEG)
+    return Plane((ch["x"], ch["y"] + ch["height"] / 2 - 3.2, zb - 6.0), x_dir=(1, 0, 0),
+                 z_dir=(0, math.sin(t), math.cos(t)))
+
+
+def build_flapper(ch, zb) -> None:
+    hw = ch["width"] / 2 - 3.0
+    plate = rrect(0, -FLAP_LEN / 2, 2 * hw, FLAP_LEN, 3.0, -0.6, 0.6)
+    plate -= box(-hw - 1, hw + 1, -1.0, 1.0, -5, 5)
+    # 折り返した下端と、打ち出しの補強枠
+    plate += prism_x([(-0.6, -FLAP_LEN + 2.6), (0.6, -FLAP_LEN + 2.6), (2.0, -FLAP_LEN + 0.9), (2.0, -FLAP_LEN),
+                      (0.9, -FLAP_LEN), (-0.6, -FLAP_LEN + 1.6)], -hw + 4, hw - 4, [0, 0, 0.5, 0.5, 0.5, 0])
+    boss = rrect(0, -FLAP_LEN / 2 + 0.2, 2 * hw - 12, FLAP_LEN - 11, 2.4, 0.3, 1.2)
+    plate += chamfer(edges_at_z(boss, 1.2), 0.5)
+    plate -= rrect(0, -FLAP_LEN / 2 + 0.2, 2 * hw - 18, FLAP_LEN - 16, 1.4, 0.6, 5)
+    along = Rot(0, 90, 0)
+    for x0, x1 in ((-hw, -hw + 14), (-7, 7), (hw - 14, hw)):
+        plate += Pos((x0 + x1) / 2, 0, 0) * along * Cylinder(1.7, x1 - x0)
+        plate += box(x0, x1, -2.2, 0, -0.6, 0.6)
+    plate += along * Cylinder(1.0, 2 * hw + 4.0)
+    node("payout_chute_flapper", flapper_frame(ch, zb).location * plate)
+
+
+def ashtray_recess() -> Part:
+    """灰皿の受け箱が沈む穴（扉シャーシと右柱の両方を同じ工具で抜く）"""
+    a = TRAY["ashtray"]
+    w, h = a["width"] - 2 * PLATE_BORDER + 2 * TUB_WALL, a["height"] - 2 * PLATE_BORDER + 2 * TUB_WALL
+    return rrect(a["x"], a["y"], w + 0.4, h + 0.4, 2.4, DATUM - TUB_DEPTH - 0.2, DATUM + 1)
+
+
+def build_ashtray() -> None:
+    a, b = TRAY["ashtray"], PLATE_BORDER
+    x, y, w, h = a["x"], a["y"], a["width"] - 2 * b, a["height"] - 2 * b
+    housing = ring(x, y, w, h, b, b, DATUM, DATUM + 4.4, r_in=1.5, r_out=PLATE_R, f_out=1.3, c_in=0.8)
+    tub = rrect(x, y, w + 2 * TUB_WALL, h + 2 * TUB_WALL, 2.2, DATUM - TUB_DEPTH, DATUM + 0.5)
+    tub -= rrect(x, y, w, h, 1.5, DATUM - TUB_DEPTH + TUB_WALL, 60)
+    node("ashtray_housing", housing + tub)
+
+    # 下端で蝶番留めの蓋。わずかに手前へ倒れ、上縁の中央を指先の形に欠く
+    t = math.radians(9.0)
+    fr = Plane((x, y - h / 2 + 1.9, DATUM - 0.9), x_dir=(1, 0, 0), z_dir=(0, -math.sin(t), math.cos(t)))
+    lw, lh = w - 1.2, h - 3.6
+    lid = rrect(0, lh / 2 + 0.8, lw, lh - 0.8, 1.2, -0.6, 2.4)
+    crown = (lw / 2) ** 2 / (2 * 1.7)
+    lid = lid & (Pos(0, lh / 2, 2.4 - crown) * Rot(90, 0, 0) * Cylinder(crown, lh + 10))
+    lid -= Pos(0, lh + 2.6, 0) * Cylinder(6.2, 20)
+    lid = Part(lid.wrapped)
+    front = [e for f in lid.faces() if f.geom_type == GeomType.CYLINDER and f.normal_at().Z > 0.9 for e in f.edges()]
+    lid = chamfer(front, 0.45)
+    # 蝶番の心棒と、板の裏から回る二本の腕
+    for s in (-1, 1):
+        lid += box(s * 13 - 3, s * 13 + 3, -0.4, 2.6, -0.9, 0.3)
+    lid += Pos(0, -0.6, -0.5) * Rot(0, 90, 0) * Cylinder(0.9, lw)
+    node("ashtray_lid", fr.location * lid)
+
+
+def build_spec_plate() -> None:
+    p, b = TRAY["specPlate"], PLATE_BORDER
+    x, y, w, h = p["x"], p["y"], p["width"] - 2 * b, p["height"] - 2 * b
+    frame = ring(x, y, w, h, b, b, DATUM, DATUM + 3.8, r_in=1.0, r_out=PLATE_R, f_out=1.2, c_in=1.4)
+    node("spec_plate_bezel", frame + rrect(x, y, w + 1, h + 1, 1.4, DATUM, SPEC_FACE_Z))
+
+
 def build_drain_lever(ow) -> None:
     d = TRAY["drainLever"]
     assert abs(d["x"] - ow) < 1e-6
@@ -766,9 +1049,24 @@ CHUTE_WALL = 2.5
 PILLAR_Z = 33.0  # 柱の主稜
 PRISM_SEAT_Z = 28.5
 LOW_SPK_R = 9.0
+MOLD_IN_Z, MOLD_OUT_Z = 28.0, 29.2  # 柱の内外の棚 = クロムモールの座
+SIDE_CHAMBERS = 8  # 縦プリズムの LED 室数
+DOT_LENS_CHAMBERS = 3
+HOOD_BACK_Z = DOT["screenZ"] - 0.7  # 画面の裏へ回るフード底板の裏面
+HOOD_FLARE = (0.9, 2.4)  # 画面の縁からの開き [ガラス直後, 前縁]
+HOOD_WALL = 1.2
+DOT_CHROME_Z = DOT["hoodFrontZ"] + 2.5
+SCOOP_X1, SCOOP_FLOOR = 29.0, 6.0  # 投入口受け皿の右端（投入口中心から）と谷の高さ
+DRAIN_HOLE = (114.0, 48.0, 13.0)  # メダル抜き穴の (x, z, 半径)。着席目線で前縁越しに見える奥寄り
+DRAIN_LEAD, DRAIN_DEPTH = 2.0, 8.0
+FLAP_DEG, FLAP_LEN = 22.0, 24.0
+PLATE_BORDER, PLATE_R = 3.5, 3.0  # 灰皿・仕様銘板の額縁
+TUB_WALL, TUB_DEPTH = 1.2, 16.0
+SPEC_FACE_Z = DATUM + 1.2  # 銘板の内側平面。シールはこの 0.4 mm 手前に貼る
+UPPER_ZONE = ZONE["upperPanel"]
 UPPER_BORDER = UPPER["centerY"] - UPPER["artHeight"] / 2 - ZONE["upperPanel"]["yBot"] - 0.4
 LOWER_BORDER = ZONE["lowerPanel"]["height"] / 2 - LOWER["height"] / 2 - 0.5
-STOP_SEAT, STOP_TOP = 2.2, 3.0  # 斜面からの法線方向の高さ
+STOP_SEAT, STOP_TOP, STOP_RING = 2.2, 3.0, 3.6  # 斜面からの法線方向の高さ（座 / 板 / 環）
 SOFTEN_LOG: list[str] = []
 
 
@@ -808,6 +1106,7 @@ def build_all() -> None:
     build_hinges()
     build_canopy()
     build_panels()
+    build_dot_lcd()
     build_reel_window()
     build_tray()
     missing, extra = set(REQUIRED_NODES) - NODES.keys(), NODES.keys() - set(REQUIRED_NODES)
@@ -956,13 +1255,15 @@ def closed_oriented(weld_tris: np.ndarray) -> bool:
 FINE = (0.1, 0.62)
 TOLERANCE = {
     "outer_cabinet_box": (0.15, 0.6),
-    "door_chassis_body": (0.15, 0.9), "door_hinges": (0.12, 0.8),
+    "door_chassis_body": (0.15, 0.9), "door_hinges": (0.12, 1.1),
     "speaker_grille_upper_L": (0.08, 0.24), "speaker_grille_upper_R": (0.08, 0.24),
     "speaker_grille_lower_L": (0.08, 0.24), "speaker_grille_lower_R": (0.08, 0.24),
-    "lower_tray_body": (0.08, 0.4),
+    "lower_tray_body": (0.09, 0.5),
     "control_deck_body": (0.08, 0.27), "control_deck_chrome_trim": (0.08, 0.3),
     "top_canopy_housing": (0.08, 0.4),
     "door_side_pillar_L": (0.06, 0.4), "door_side_pillar_R": (0.06, 0.4),
+    "coin_slot_tower": (0.1, 0.5), "stop_console_plate": (0.1, 0.62), "ashtray_lid": (0.06, 0.6),
+    "payout_chute_flapper": (0.1, 0.8),
 }
 
 
@@ -996,7 +1297,18 @@ def audit_keepouts() -> list[str]:
                    [n for n in allnodes if n != "reel_dividers"]))
     fh = REELZ["faceHalfWidth"]
     checks.append(("faceplate region above z=24", box(-fh, fh, REELZ["yBot"], REELZ["yTop"], DATUM, 80),
-                   ["door_chassis_body", "door_side_pillar_L", "door_side_pillar_R"]))
+                   ["door_chassis_body", "door_side_pillar_L", "door_side_pillar_R", "dot_lcd_housing",
+                    "door_side_chrome_L", "door_side_chrome_R"]))
+    lw, lh = DOT["lcdWidth"] / 2, DOT["lcdHeight"] / 2
+    checks.append((f"dot LCD screen+glass (z>{DOT['screenZ'] - 0.2:.1f})", box(
+        -lw, lw, DOT["centerY"] - lh, DOT["centerY"] + lh, DOT["screenZ"] - 0.2, 80), allnodes))
+    sp = TRAY["specPlate"]
+    pw, ph = sp["width"] / 2 - PLATE_BORDER, sp["height"] / 2 - PLATE_BORDER
+    checks.append((f"spec sticker (z>{SPEC_FACE_Z + 0.2:.1f})", box(
+        sp["x"] - pw + 0.3, sp["x"] + pw - 0.3, sp["y"] - ph + 0.3, sp["y"] + ph - 0.3, SPEC_FACE_Z + 0.2, 80), allnodes))
+    cs, med = DECK["coinSlot"], TRAY["medal"]
+    checks.append(("medal standing in the coin slot", deck_frame(DECK["shelfA"], DECK["shelfB"], cs["s"], cs["x"]).location
+                   * Pos(0, 0, 21.5) * Rot(0, 90, 0) * Cylinder(med["diameter"] / 2, med["thickness"]), allnodes))
 
     def art(name, cy, w, h, z, z1=60):
         checks.append((name, box(-w / 2, w / 2, cy - h / 2, cy + h / 2, z, z1), allnodes))
@@ -1026,6 +1338,14 @@ def audit_keepouts() -> list[str]:
     iw = TRAY["innerWidth"] / 2
     checks.append(("medal volume (front of ramp)", box(-iw + 10, iw - 10, TRAY["floorInnerY"], TRAY["frontRimTopY"],
                    TRAY["backZ"] + 33, TRAY["innerFrontZ"] - 10), allnodes))
+    (_, x1), (z0, z1), rx, _, _ = medal_bounds()
+    r, yf = med["diameter"] / 2, TRAY["floorInnerY"]
+    for s in (-1, 1):
+        # 中心の可動域に半径を足した掃引領域（樋の側面まで）
+        xa, xb = sorted((s * (rx - r), s * (x1 + r)))
+        checks.append((f"medal field beside ramp {'R' if s > 0 else 'L'} (6 mm deep)",
+                       prism_y([(xa, z0 - r + 0.01), (xb, z0 - r + 0.01), (xb, z1 + r), (xa, z1 + r)], yf, yf + 6, [r] * 4),
+                       allnodes))
 
     lines = []
     for name, vol, targets in checks:
@@ -1036,6 +1356,102 @@ def audit_keepouts() -> list[str]:
                 hits.append(f"{t}={v:.2f}mm3")
         lines.append(f"  {'OK  ' if not hits else 'FAIL'} {name}" + (f"  <- {', '.join(hits)}" if hits else ""))
     return lines
+
+
+def medal_bounds():
+    """床に寝たメダルの中心が置ける範囲: x, z, 樋の除外 (|x|<rx かつ z<rz), 抜き穴の除外半径"""
+    r = TRAY["medal"]["diameter"] / 2
+    ramp = [s.bounding_box() for s in NODES["payout_chute_ramp"]]
+    flat = TRAY["innerWidth"] / 2 - 7.0  # 床の隅丸 R7 の内側
+    return ((-flat + r, flat - r), (TRAY["backZ"] + r, TRAY["innerFrontZ"] - 7.0 - r),
+            max(b.max.X for b in ramp) + r, max(b.max.Z for b in ramp) + r, DRAIN_HOLE[2] + DRAIN_LEAD + r)
+
+
+def audit_floor() -> list[str]:
+    """メダル置き場の床が実際に詰まっているか（抜き穴以外に穴・段が無いか）"""
+    (x0, x1), (z0, z1), *_ = medal_bounds()
+    r, yf = TRAY["medal"]["diameter"] / 2, TRAY["floorInnerY"]
+    slab = box(x0 - r + 7, x1 + r - 7, yf - 1.9, yf - 0.9, z0 - r, z1 + r)
+    hx, hz, hr = DRAIN_HOLE
+    slab -= Pos(hx, yf, hz) * Rot(90, 0, 0) * Cylinder(hr + DRAIN_LEAD, 20)
+    want, got = slab.volume, sum(common_volume(s, k) for s in NODES["lower_tray_body"] for k in slab.solids())
+    return [f"  {'OK  ' if abs(want - got) < 0.5 else 'FAIL'} tray floor solid outside the drain hole "
+            f"({got:.1f}/{want:.1f} mm3)"]
+
+
+NEW_NODES = """dot_lcd_housing dot_lcd_hood dot_lcd_chrome_bezel dot_lcd_side_bezel_L dot_lcd_side_bezel_R
+dot_lcd_side_lens_L dot_lcd_side_lens_R door_side_chrome_L door_side_chrome_R payout_chute_flapper
+ashtray_housing ashtray_lid spec_plate_bezel""".split()
+
+
+def audit_assembly() -> list[str]:
+    """v2 で足した部品が他のどの部品とも食い込まないこと（埋め込み嵌合なし）"""
+    lines = []
+    for a in NEW_NODES:
+        hits = []
+        for b in NODES:
+            if b == a or (b in NEW_NODES and NEW_NODES.index(b) < NEW_NODES.index(a)):
+                continue
+            v = sum(common_volume(s, t) for s in NODES[a] for t in NODES[b])
+            if v > 0.01:
+                hits.append(f"{b}={v:.2f}mm3")
+        lines.append(f"  {'OK  ' if not hits else 'FAIL'} {a}" + (f"  <- {', '.join(hits)}" if hits else ""))
+    return lines
+
+
+def audit_door_gap() -> list[str]:
+    """扉側の部品が扉の輪郭 = 箱との 2.5 mm 見切りの内側に収まるか（蝶番だけは隙間に入る）"""
+    hw, gap, wall = DOOR["pillarOuterX"], DOOR["shadowGap"], OUTER["wallThickness"]
+    gaps = (OUTER["cavityWidth"] / 2 - hw, OUTER["topY"] - wall - DOOR["topY"], DOOR["bottomY"] - OUTER["bottomY"] - wall)
+    lines = [f"  {'OK  ' if all(abs(g - gap) < 1e-9 for g in gaps) else 'FAIL'} side/top/bottom gap = "
+             + " / ".join(f"{g:.2f}" for g in gaps) + " mm"]
+    for name, solids in NODES.items():
+        if name in ("outer_cabinet_box", "door_hinges"):
+            continue
+        for b in (s.bounding_box() for s in solids):
+            if max(b.max.X, -b.min.X) > hw + 1e-3 or b.max.Y > DOOR["topY"] + 1e-3 or b.min.Y < DOOR["bottomY"] - 1e-3:
+                lines.append(f"  FAIL {name} leaves the door outline")
+    return lines
+
+
+def report_mounts() -> None:
+    """Three.js 側が使う取付座標"""
+    def xyz(v):
+        return f"({v.X:.3f}, {v.Y:.3f}, {v.Z:.3f})"
+
+    a, b, f = DECK["shelfA"], DECK["shelfB"], DECK["faceB"]
+    fr = deck_frame(b, f, DECK["stopPlate"]["s"], 0)
+    print("\nMounting data (mm):")
+    print(f"  stop_console_plate  origin {xyz(fr.origin)} normal {xyz(fr.z_dir)}  "
+          f"seat +{STOP_SEAT} / plate +{STOP_TOP} / ring +{STOP_RING}  buttons x={DECK['stopButtons']['xs']}")
+    print(f"  dot LCD             screen 136x38 z={DOT['screenZ']}  glass z={DOT['glassZ']}  centre y={DOT['centerY']}")
+    k = HOOD_FLARE[0] + (HOOD_FLARE[1] - HOOD_FLARE[0]) * 0.6 / (DOT["hoodFrontZ"] - DOT["glassZ"] + 0.6)
+    print(f"                      hood opening at glass plane {DOT['lcdWidth'] + 2 * k:.2f} x {DOT['lcdHeight'] + 2 * k:.2f}")
+    p = TRAY["specPlate"]
+    print(f"  spec_plate          face z={SPEC_FACE_Z:.2f}  sticker plane z={SPEC_FACE_Z + 0.4:.2f}  centre ({p['x']}, {p['y']})  "
+          f"clear {p['width'] - 2 * PLATE_BORDER:.1f} x {p['height'] - 2 * PLATE_BORDER:.1f} (corner R1.0)")
+    fl = flapper_frame(TRAY["payoutChute"], TRAY["backZ"])
+    print(f"  payout_chute_flapper hinge axis {xyz(fl.origin)}  swing {FLAP_DEG} deg toward the player")
+    for other in ("payout_chute_ramp", "payout_chute_housing", "lower_tray_body"):
+        d = min(s.distance_to(t) for s in NODES["payout_chute_flapper"] for t in NODES[other])
+        print(f"                      clearance to {other}: {d:.2f}")
+    (x0, x1), (z0, z1), rx, rz, hr = medal_bounds()
+    hx, hz, r = DRAIN_HOLE
+    print(f"  coin drain hole     centre (x={hx}, z={hz}) R{r} + countersink to R{r + DRAIN_LEAD}: "
+          f"x {hx - r - DRAIN_LEAD:.1f}..{hx + r + DRAIN_LEAD:.1f}, z {hz - r - DRAIN_LEAD:.1f}..{hz + r + DRAIN_LEAD:.1f}, depth {DRAIN_DEPTH}")
+    print(f"  medal centres       x {x0:.1f}..{x1:.1f}, z {z0:.1f}..{z1:.1f}; not (|x|<{rx:.1f} and z<{rz:.1f}); "
+          f"not within {hr:.1f} of the drain centre")
+    print("Extents past the spec envelope:")
+    groups = (("controlDeck.maxZ", DECK["maxZ"], ("control_deck", "stop_console", "coin_slot", "coin_return", "door_key")),
+              ("lowerTray.maxZ", TRAY["maxZ"], ("lower_tray", "payout_chute", "coin_drain")),
+              ("topCanopy.frontZ", CANOPY["frontZ"], ("top_canopy", "crown_prism", "speaker_bezel_upper", "speaker_grille_upper",
+                                                      "door_side_chrome")))
+    for label, lim, heads in groups:
+        over = [f"{n} z={m:.2f} (+{m - lim:.2f})" for n in NODES if n.startswith(heads)
+                for m in [max(s.bounding_box().max.Z for s in NODES[n])] if m > lim + 0.01]
+        print(f"  {label}={lim}: {', '.join(over) or 'none'}")
+    over = [n for n, ss in NODES.items() if max(s.bounding_box().max.Y for s in ss) > OUTER["topY"] + 1e-3]
+    print(f"  outer.topY={OUTER['topY']}: {', '.join(over) or 'none'}")
 
 
 def audit_coplanar() -> list[str]:
@@ -1130,22 +1546,30 @@ def main() -> int:
     names = set(loaded.graph.nodes_geometry)
     checks = [
         (f"nodes {len(names)}/{len(REQUIRED_NODES)}", names == set(REQUIRED_NODES)),
-        (f"total triangles {total:,} (20,000-55,000)", 20_000 <= total <= 55_000),
+        (f"total triangles {total:,} (<= 65,000)", total <= 65_000),
         (f"total vertices {verts:,}", True),
-        (f"file size {size:,} bytes (<= 1.5 MB)", size <= 1_500_000),
+        (f"file size {size:,} bytes (<= 1.9 MB)", size <= 1_900_000),
     ]
     print()
     for label, good in checks:
         print(f"{'OK  ' if good else 'FAIL'} {label}")
         ok &= good
+    print(f"     SHA-256 {hashlib.sha256(args.out.read_bytes()).hexdigest()}")
     if not args.no_audit:
         print("\nKeep-out audit (B-rep intersection volume):")
-        keep = audit_keepouts()
+        keep = audit_keepouts() + audit_floor()
         print("\n".join(keep))
+        print("Assembly audit (v2 parts against every other node):")
+        asm = audit_assembly()
+        print("\n".join(asm))
+        print("Door outline audit:")
+        gap = audit_door_gap()
+        print("\n".join(gap))
         print("Coplanar (Z-fighting) audit:")
         cop = audit_coplanar()
         print("\n".join(cop))
-        ok &= not any("FAIL" in line for line in keep + cop)
+        ok &= not any("FAIL" in line for line in keep + asm + gap + cop)
+        report_mounts()
     print(f"\n{'PASS' if ok else 'FAIL'}  {args.out}  ({time.time() - t0:.1f}s)")
     return 0 if ok else 1
 

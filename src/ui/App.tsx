@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties } from 'react';
+import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import { availableBets, hasMultipleBets, lotteryFor } from '../core/bet-modes.js';
 import { GameSession, initialState } from '../core/game.js';
 import { playPerfect } from '../core/sim.js';
@@ -28,7 +28,7 @@ import { PANEL_IMAGE, SYMBOL_IMAGES } from './symbol-assets.js';
 import { LAMPS_ALL_ON } from './reel-gl.js';
 import type { LampLevels, SymbolLook } from './reel-gl.js';
 import { createCabinetView, PLAY_H, VIEW_H, VIEW_W } from './cabinet-gl.js';
-import type { CabinetCameraMode, CabinetView, ControlId } from './cabinet-gl.js';
+import type { CabinetCameraMode, CabinetView, ControlId, DotLcdInput } from './cabinet-gl.js';
 import {
   FLASH_CYCLES,
   FLASH_PERIOD_MS,
@@ -116,6 +116,7 @@ const LARGE_DISPLAY_KEY = 'daredemo.largeDisplay.v1';
 /** ツールタブ。遊ぶ場所（筐体）は左ステージに常時表示し、道具は右ドックで役割別に分ける */
 type TabId = 'play' | 'sound' | 'build' | 'lab';
 const TAB_KEY = 'daredemo.activeTab.v1';
+const CAMERA_KEY = 'daredemo.cameraMode.v1';
 const TABS: readonly { id: TabId; label: string }[] = [
   { id: 'play', label: 'プレイ' },
   { id: 'sound', label: 'サウンド' },
@@ -413,7 +414,9 @@ export function App() {
   const [cabinetView, setCabinetView] = useState<CabinetView | null>(null);
   const cabinetViewRef = useRef<CabinetView | null>(null);
   cabinetViewRef.current = cabinetView;
-  const [cameraMode, setCameraMode] = useState<CabinetCameraMode>('full');
+  const [cameraMode, setCameraMode] = useState<CabinetCameraMode>(() =>
+    loadStored<CabinetCameraMode>(CAMERA_KEY, 'full', oneOf('full', 'play', 'focus')),
+  );
   const [glUnavailable, setGlUnavailable] = useState(false);
   const anchorRef = useCallback(
     (id: ControlId) => (element: HTMLElement | null) => {
@@ -445,6 +448,7 @@ export function App() {
 
   useEffect(() => {
     cabinetView?.setCameraMode(cameraMode);
+    if (cameraMode !== 'inspect') saveStored(CAMERA_KEY, cameraMode);
   }, [cabinetView, cameraMode]);
 
   useEffect(() => {
@@ -643,12 +647,36 @@ export function App() {
     [applyMachine],
   );
 
+  const lastPointerFireRef = useRef<Partial<Record<ControlId, number>>>({});
+  const bindInstantControl = useCallback(
+    (id: ControlId, action: () => void, hapticMs = 8) => ({
+      onPointerDown: (e: ReactPointerEvent<HTMLButtonElement>) => {
+        if (!e.isPrimary || e.button !== 0 || e.currentTarget.disabled) return;
+        lastPointerFireRef.current[id] = performance.now();
+        if (e.pointerType === 'touch') {
+          try {
+            navigator.vibrate?.(hapticMs);
+          } catch {
+            // 触覚 API 非対応・拒否時は無視
+          }
+        }
+        action();
+      },
+      onClick: () => {
+        if (performance.now() - (lastPointerFireRef.current[id] ?? -Infinity) < 500) return;
+        action();
+      },
+    }),
+    [],
+  );
+
   /** MAX BET（演出）。ベット音「ミ」を鳴らして BET 済み表示にする */
   const pressBet = useCallback(() => {
     if (phaseRef.current !== 'ready' || betDoneRef.current) return;
     if (engineRef.current.pendingRebet) return; // 再遊技は自動ベット
     playSfx('bet');
     cabinetViewRef.current?.press('bet');
+    betDoneRef.current = true;
     setBetDone(true);
   }, [playSfx]);
 
@@ -665,7 +693,7 @@ export function App() {
   );
 
   const pullLever = useCallback(() => {
-    if (phaseRef.current !== 'ready') return;
+    if (phaseRef.current !== 'ready' || sessionRef.current !== null) return;
     stopPayout(true); // 払い出しの刻みが残っていれば一括で入れてから次ゲーム
     // 強制フラグ（教材モード）: 次の 1 ゲームだけ抽選を上書き
     const sel = forceSelRef.current;
@@ -882,7 +910,7 @@ export function App() {
       const session = sessionRef.current;
       if (phaseRef.current !== 'spinning' || !session) return;
       const view = reelsRef.current[reel]!;
-      if (view.stopped || view.motion === null) return;
+      if (view.stopped || view.motion === null || session.stopped.some((s) => s.reel === reel)) return;
       const now = performance.now();
       // 定速到達前はボタン未点灯（実機のボタン有効化）。押しても何も起きない
       if (!isArmed(now - view.motion.startAt)) return;
@@ -1088,6 +1116,22 @@ export function App() {
 
   // 筐体ビューへ表示内容を渡す（毎レンダリング。ビュー側は次の 1 フレームにまとめて描く）
   useEffect(() => {
+    let dot: DotLcdInput;
+    if (engine.base.type === 'bonus') {
+      const kind = bonusKinds.get(engine.base.run.bonusId);
+      dot = { mode: 'bonus', label: kind === 'rb' ? 'REG BONUS! * CHANCE! *' : 'BIG BONUS! * CONGRATS! *' };
+    } else if (lampOn || (subFxOn && subView.fourth?.flash)) {
+      dot = { mode: 'chance', label: '!CHANCE!' };
+    } else if (navDisplay !== null) {
+      const navFirst: 0 | 1 | 2 = navDisplay.correctFirst === 1 ? 1 : navDisplay.correctFirst === 2 ? 2 : 0;
+      dot = { mode: 'nav', navFirst };
+    } else if (phase === 'spinning' || phase === 'waiting') {
+      dot = { mode: 'spin' };
+    } else if (lastEvent && (lastEvent.replayWon || lastEvent.payout > 0)) {
+      dot = { mode: 'win', label: lastEvent.replayWon ? 'REPLAY!' : `WIN +${lastEvent.payout}` };
+    } else {
+      dot = { mode: 'idle', label: 'SARUDORA A-TYPE', credit };
+    }
     cabinetView?.setState({
       credit,
       win: winShown,
@@ -1099,6 +1143,7 @@ export function App() {
       flash: flashOn,
       inBonus: engine.base.type === 'bonus',
       lowerPanelOff: flashOn === false,
+      dot,
     });
   });
 
@@ -1258,13 +1303,16 @@ export function App() {
           </a>
 
           <a className="topbar-btn" href={REPOSITORY_URL} target="_blank" rel="noreferrer" title="GitHub リポジトリ">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+              <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+            </svg>
             <span className="topbar-btn-label">GitHub</span>
           </a>
         </div>
       </header>
 
       <div className="slot-workspace">
-        <section className="stage-pane" data-mood={stageMood}>
+        <section className="stage-pane" data-mood={stageMood} data-camera={cameraMode}>
           <DataLampBar stats={playStats} statusChips={statusChips} />
 
           <div className={`cabinet stage-cabinet-wrap ${glUnavailable ? '' : 'cabinet-gl'}`}>
@@ -1347,6 +1395,7 @@ export function App() {
                   [
                     ['full', '全体'],
                     ['play', 'ズーム'],
+                    ['focus', 'プレイ特化'],
                     ['inspect', '3D鑑賞'],
                   ] as const
                 ).map(([id, label]) => (
@@ -1360,9 +1409,11 @@ export function App() {
                     title={
                       id === 'inspect'
                         ? 'ドラッグで回転・ホイールで拡大して3D筐体を鑑賞'
-                        : id === 'play'
-                          ? 'リール窓と操作部を拡大して目押ししやすく表示'
-                          : '実機475×810mmの全貌を表示'
+                        : id === 'focus'
+                          ? 'ドット液晶・電飾演出・リールを正面寄りで最大化＆ハイコントラスト表示'
+                          : id === 'play'
+                            ? 'リール窓と操作部を拡大して目押ししやすく表示'
+                            : '実機475×810mmの全貌を表示'
                     }
                   >
                     {label}
@@ -1432,7 +1483,7 @@ export function App() {
                   <button
                     className="bet-btn"
                     ref={anchorRef('bet')}
-                    onClick={pressBet}
+                    {...bindInstantControl('bet', pressBet, 10)}
                     disabled={phase !== 'ready' || betDone || engine.pendingRebet}
                     data-testid="bet"
                     title={engine.pendingRebet ? '再遊技（自動ベット）' : 'MAX BET'}
@@ -1442,7 +1493,7 @@ export function App() {
                   <button
                     className="lever"
                     ref={anchorRef('lever')}
-                    onClick={pullLever}
+                    {...bindInstantControl('lever', pullLever, 14)}
                     disabled={phase !== 'ready'}
                     data-testid="lever"
                   >
@@ -1453,7 +1504,7 @@ export function App() {
                       key={reel}
                       className="stop-btn"
                       ref={anchorRef(`stop${reel}` as ControlId)}
-                      onClick={() => stopReel(reel)}
+                      {...bindInstantControl(`stop${reel}` as ControlId, () => stopReel(reel), 8)}
                       disabled={phase !== 'spinning' || !armed || reels[reel]!.stopped}
                       data-testid={`stop-${reel}`}
                     >
@@ -1474,6 +1525,13 @@ export function App() {
                 </div>
               </div>
             </div>
+
+            {!glUnavailable && cameraMode === 'inspect' && (
+              <div className="stage-inspect-hint" aria-hidden>
+                <span className="hint-desktop">ドラッグで回転・ホイールで拡大・右ドラッグで移動</span>
+                <span className="hint-touch">1本指で回転・ピンチで拡大・2本指で移動</span>
+              </div>
+            )}
 
             {lastEvent && lastEvent.wins.length > 0 && (
               <div className="stage-hud-win">
@@ -1501,18 +1559,86 @@ export function App() {
             </div>
           )}
 
-          <div className="key-bar" aria-label="キーボード操作ガイド">
-            <span className={`key-chip ${betKeyReady ? 'key-amber' : ''}`}>
+          <div className="key-bar" role="group" aria-label="キーボード・クリック操作バー">
+            <button
+              type="button"
+              className={`key-chip ${betKeyReady ? 'key-amber' : ''}`}
+              {...bindInstantControl('bet', pressBet, 10)}
+              disabled={!betKeyReady}
+              data-testid="bar-bet"
+              title="MAX BET (B)"
+            >
               <kbd>B</kbd> {engine.pendingRebet ? '再遊技' : betDone ? 'BET済' : 'BET'}
-            </span>
-            <span className={`key-chip ${phase === 'waiting' ? 'key-wait' : leverKeyReady ? 'key-amber' : ''}`}>
+            </button>
+            <button
+              type="button"
+              className={`key-chip ${phase === 'waiting' ? 'key-wait' : leverKeyReady ? 'key-amber' : ''}`}
+              {...bindInstantControl('lever', pullLever, 14)}
+              disabled={phase !== 'ready'}
+              data-testid="bar-lever"
+              title="スタートレバー (Space)"
+            >
               <kbd>Space</kbd> {phase === 'waiting' ? 'ウエイト中' : 'レバー'}
-            </span>
-            {(['J', 'K', 'L'] as const).map((k, reel) => (
-              <span key={k} className={`key-chip ${stopKeyReady(reel) ? 'key-blue' : ''}`}>
-                <kbd>{k}</kbd> {['左', '中', '右'][reel]}
-              </span>
-            ))}
+            </button>
+            {(['J', 'K', 'L'] as const).map((k, reel) => {
+              const ready = stopKeyReady(reel);
+              return (
+                <button
+                  key={k}
+                  type="button"
+                  className={`key-chip ${ready ? 'key-blue' : ''}`}
+                  {...bindInstantControl(`stop${reel}` as ControlId, () => stopReel(reel), 8)}
+                  disabled={!ready}
+                  data-testid={`bar-stop-${reel}`}
+                  title={`${['左', '中', '右'][reel]}ストップ (${k})`}
+                >
+                  <kbd>{k}</kbd> {['左', '中', '右'][reel]}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="mobile-play-deck" role="group" aria-label="タッチ操作デッキ">
+            <button
+              type="button"
+              className={`mobile-deck-btn mobile-bet-btn ${betKeyReady ? 'is-lit' : ''}`}
+              {...bindInstantControl('bet', pressBet, 10)}
+              disabled={!betKeyReady}
+              data-testid="mobile-bet"
+              aria-label="MAX BET"
+            >
+              {engine.pendingRebet ? '再遊技' : betDone ? 'BET済' : 'BET'}
+            </button>
+            <button
+              type="button"
+              className={`mobile-deck-btn mobile-lever-btn ${phase === 'waiting' ? 'is-wait' : leverKeyReady ? 'is-lit' : ''}`}
+              {...bindInstantControl('lever', pullLever, 14)}
+              disabled={phase !== 'ready'}
+              data-testid="mobile-lever"
+              aria-label="スタートレバー"
+            >
+              <span className="mobile-lever-ball" aria-hidden />
+              <span>{phase === 'waiting' ? 'WAIT' : 'START'}</span>
+            </button>
+            <span className="mobile-deck-divider" aria-hidden />
+            {[0, 1, 2].map((reel) => {
+              const ready = stopKeyReady(reel);
+              const navTarget = ready && navDisplay?.correctFirst === reel;
+              return (
+                <button
+                  key={reel}
+                  type="button"
+                  className={`mobile-deck-btn mobile-stop-btn ${ready ? 'is-lit' : ''} ${navTarget ? 'is-nav' : ''}`}
+                  {...bindInstantControl(`stop${reel}` as ControlId, () => stopReel(reel), 8)}
+                  disabled={!ready}
+                  data-testid={`mobile-stop-${reel}`}
+                  aria-label={`${['左', '中', '右'][reel]}ストップ`}
+                >
+                  <span className="mobile-stop-label">{['左', '中', '右'][reel]}</span>
+                  <span className="mobile-stop-num">{['1', '2', '3'][reel]}</span>
+                </button>
+              );
+            })}
           </div>
         </section>
 

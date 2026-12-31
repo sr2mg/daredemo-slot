@@ -21,6 +21,8 @@ import {
   createAbsGrainMaps,
   createBrushedSteelMaps,
   createDarkWoodMaps,
+  createMedalMaps,
+  createPrismCellEmissiveMap,
   createSmudgeTexture,
   createSpeakerMeshMaps,
 } from './cabinet-textures.js';
@@ -39,9 +41,12 @@ export interface CabinetMaterialBank {
   coinReturnRed: MeshPhysicalMaterial;
   prismCrown: MeshPhysicalMaterial;
   prismSide: MeshPhysicalMaterial;
+  prismDotSideL: MeshPhysicalMaterial;
+  prismDotSideR: MeshPhysicalMaterial;
   rubberBoot: MeshStandardMaterial;
   screwMetal: MeshStandardMaterial;
   medalSilver: MeshStandardMaterial;
+  ashtraySteel: MeshStandardMaterial;
   interiorBlack: MeshBasicMaterial;
   antiGlareGlass: MeshStandardMaterial;
   dispose(): void;
@@ -136,6 +141,23 @@ export function createCabinetMaterials(): CabinetMaterialBank {
   if (speakerMaps.map) track(speakerMaps.map);
   track(speakerMaps.roughnessMap);
   track(speakerMaps.normalMap);
+  // CAD の UV は koma 単位のワールド座標なので、各プリズムの物理チャンバー溝と厳密に repeat / offset を合わせる
+  const prismCrownMap = track(createPrismCellEmissiveMap(5, 1));
+  prismCrownMap.repeat.set(0.2199, 1.6964);
+  prismCrownMap.offset.set(0.5, -10.964);
+  const prismSideMap = track(createPrismCellEmissiveMap(1, 8));
+  prismSideMap.repeat.set(5.278, 0.1291);
+  prismSideMap.offset.set(0.5, 0.212);
+  const prismDotMapR = track(createPrismCellEmissiveMap(3, 1));
+  prismDotMapR.repeat.set(0.8482, 1.4844);
+  prismDotMapR.offset.set(-1.893, -3.094);
+  const prismDotMapL = track(createPrismCellEmissiveMap(3, 1));
+  prismDotMapL.repeat.set(0.8482, 1.4844);
+  prismDotMapL.offset.set(2.893, -3.094);
+  const medalMaps = createMedalMaps();
+  if (medalMaps.map) track(medalMaps.map);
+  track(medalMaps.roughnessMap);
+  track(medalMaps.normalMap);
 
   const outerWood = track(
     new MeshStandardMaterial({
@@ -236,7 +258,7 @@ export function createCabinetMaterials(): CabinetMaterialBank {
       clearcoatRoughness: 0.08,
     }),
   );
-  // CAD 側で実際のダイヤカット凹凸面を造形しているため、余計な法線マップは重ねず実面の反射を活かす
+  // CAD 側で実凹凸面を造形し、内部 LED コア＋反射カップ明暗マップを重ねて実機の奥行き感を出す
   const prismCrown = track(
     new MeshPhysicalMaterial({
       color: 0x450b14,
@@ -245,7 +267,8 @@ export function createCabinetMaterials(): CabinetMaterialBank {
       clearcoat: 1.0,
       clearcoatRoughness: 0.03,
       emissive: PRISM_CROWN_IDLE.clone(),
-      emissiveIntensity: 0.52,
+      emissiveMap: prismCrownMap,
+      emissiveIntensity: 0.72,
     }),
   );
   const prismSide = track(
@@ -256,7 +279,32 @@ export function createCabinetMaterials(): CabinetMaterialBank {
       clearcoat: 1.0,
       clearcoatRoughness: 0.03,
       emissive: PRISM_SIDE_IDLE.clone(),
-      emissiveIntensity: 0.72,
+      emissiveMap: prismSideMap,
+      emissiveIntensity: 0.92,
+    }),
+  );
+  const prismDotSideL = track(
+    new MeshPhysicalMaterial({
+      color: 0x1e0e32,
+      roughness: 0.1,
+      metalness: 0.12,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.03,
+      emissive: PRISM_CROWN_IDLE.clone(),
+      emissiveMap: prismDotMapL,
+      emissiveIntensity: 0.62,
+    }),
+  );
+  const prismDotSideR = track(
+    new MeshPhysicalMaterial({
+      color: 0x1e0e32,
+      roughness: 0.1,
+      metalness: 0.12,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.03,
+      emissive: PRISM_CROWN_IDLE.clone(),
+      emissiveMap: prismDotMapR,
+      emissiveIntensity: 0.62,
     }),
   );
   const rubberBoot = track(
@@ -275,9 +323,21 @@ export function createCabinetMaterials(): CabinetMaterialBank {
   );
   const medalSilver = track(
     new MeshStandardMaterial({
-      color: 0xeaf0f8,
-      metalness: 0.72,
-      roughness: 0.28,
+      color: 0xffffff,
+      map: medalMaps.map ?? null,
+      roughnessMap: medalMaps.roughnessMap,
+      normalMap: medalMaps.normalMap,
+      metalness: 0.78,
+      roughness: 0.9,
+    }),
+  );
+  const ashtraySteel = track(
+    new MeshStandardMaterial({
+      color: 0x8a909c,
+      metalness: 0.88,
+      roughness: 0.55,
+      roughnessMap: brushed.roughnessMap,
+      normalMap: brushed.normalMap,
     }),
   );
   const interiorBlack = track(new MeshBasicMaterial({ color: 0x040406 }));
@@ -307,9 +367,12 @@ export function createCabinetMaterials(): CabinetMaterialBank {
     coinReturnRed,
     prismCrown,
     prismSide,
+    prismDotSideL,
+    prismDotSideR,
     rubberBoot,
     screwMetal,
     medalSilver,
+    ashtraySteel,
     interiorBlack,
     antiGlareGlass,
     dispose() {
@@ -333,6 +396,27 @@ export function resolveCadMaterial(nodeName: string, bank: CabinetMaterialBank):
   }
   if (name.startsWith('side_prism_lens')) {
     return { material: bank.prismSide, castShadow: false, receiveShadow: true };
+  }
+  if (name.startsWith('dot_lcd_side_lens_l')) {
+    return { material: bank.prismDotSideL, castShadow: false, receiveShadow: true };
+  }
+  if (name.startsWith('dot_lcd_side_lens_r')) {
+    return { material: bank.prismDotSideR, castShadow: false, receiveShadow: true };
+  }
+  if (name.includes('dot_lcd_hood')) {
+    return { material: bank.darkAnodized, castShadow: true, receiveShadow: true };
+  }
+  if (name.includes('dot_lcd_housing')) {
+    return { material: bank.pianoBlack, castShadow: true, receiveShadow: true };
+  }
+  if (name.includes('dot_lcd_chrome_bezel') || name.includes('dot_lcd_side_bezel') || name.includes('door_side_chrome')) {
+    return { material: bank.mirrorChrome, castShadow: true, receiveShadow: true };
+  }
+  if (name.includes('payout_chute_flapper') || name.includes('ashtray_lid')) {
+    return { material: bank.ashtraySteel, castShadow: true, receiveShadow: true };
+  }
+  if (name.includes('ashtray_housing') || name.includes('spec_plate_bezel')) {
+    return { material: bank.satinChrome, castShadow: true, receiveShadow: true };
   }
   if (name.includes('speaker_grille')) {
     return { material: bank.speakerMesh, castShadow: false, receiveShadow: true };

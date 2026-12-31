@@ -272,6 +272,162 @@ export function createSmudgeTexture(): CanvasTexture {
   return tex;
 }
 
+/** ダイヤカット・プリズム内部 LED チャンバー発光マップ（単色棒ではなく、各室中央の LED コア＋反射カップ明暗を表現） */
+export function createPrismCellEmissiveMap(cellsX: number, cellsY: number): CanvasTexture {
+  const w = 512;
+  const h = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#181818';
+  ctx.fillRect(0, 0, w, h);
+
+  const cw = w / cellsX;
+  const ch = h / cellsY;
+  for (let iy = 0; iy < cellsY; iy++) {
+    for (let ix = 0; ix < cellsX; ix++) {
+      const cx = (ix + 0.5) * cw;
+      const cy = (iy + 0.5) * ch;
+      const g = ctx.createRadialGradient(cx, cy, Math.min(cw, ch) * 0.06, cx, cy, Math.max(cw, ch) * 0.62);
+      g.addColorStop(0, '#ffffff');
+      g.addColorStop(0.28, '#dcdcdc');
+      g.addColorStop(0.68, '#6e6e6e');
+      g.addColorStop(1, '#141414');
+      ctx.fillStyle = g;
+      ctx.fillRect(ix * cw + 2, iy * ch + 2, cw - 4, ch - 4);
+      // 細かい菱形リフレクタ筋
+      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(cx, iy * ch + 2);
+      ctx.lineTo(ix * cw + cw - 2, cy);
+      ctx.lineTo(cx, iy * ch + ch - 2);
+      ctx.lineTo(ix * cw + 2, cy);
+      ctx.closePath();
+      ctx.stroke();
+    }
+  }
+  const tex = new CanvasTexture(canvas);
+  tex.colorSpace = SRGBColorSpace;
+  tex.wrapS = RepeatWrapping;
+  tex.wrapT = RepeatWrapping;
+  tex.anisotropy = 8;
+  return tex;
+}
+
+/** 凹面ストップボタン内部 LED 集光コアマップ（中心が明るく外周へ滑らかに減衰） */
+export function createStopCoreEmissiveMap(): CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const g = ctx.createRadialGradient(size / 2, size / 2, size * 0.05, size / 2, size / 2, size * 0.52);
+  g.addColorStop(0, '#ffffff');
+  g.addColorStop(0.35, '#d8e6ff');
+  g.addColorStop(0.75, '#7288b8');
+  g.addColorStop(1, '#26304a');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new CanvasTexture(canvas);
+  tex.colorSpace = SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/** 刻印入り 25mm パチスロ銀メダル（外周盛り上がり縁＋ローレット風リング＋中央 SD エンブレム） */
+export function createMedalMaps(): PbrMapPair {
+  const size = 256;
+  const h = new Float32Array(size * size);
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const img = ctx.createImageData(size, size);
+  const half = size / 2;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const dx = (x - half) / half;
+      const dy = (y - half) / half;
+      const r = Math.hypot(dx, dy);
+      const a = Math.atan2(dy, dx);
+      let height = 0.45;
+      if (r > 0.86) height = 0.96; // 外周リム
+      else if (r > 0.78) height = 0.55 + Math.sin(a * 36) * 0.14; // ローレット筋
+      else if (r > 0.62 && r < 0.67) height = 0.78; // 内側飾り輪
+      else if (r < 0.56) {
+        // 中央の星形エンブレム凹凸
+        height = 0.52 + Math.cos(a * 5) * (r * 0.25);
+      }
+      h[y * size + x] = Math.max(0, Math.min(1, height));
+      const base = Math.round(176 + height * 70);
+      const i = (y * size + x) * 4;
+      img.data[i] = base;
+      img.data[i + 1] = Math.min(255, base + 2);
+      img.data[i + 2] = Math.min(255, base + 8);
+      img.data[i + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const map = new CanvasTexture(canvas);
+  map.colorSpace = SRGBColorSpace;
+  map.anisotropy = 8;
+  return {
+    map,
+    roughnessMap: scalarToGrayTexture(h, size, 0.16, 0.44, 1, 1),
+    normalMap: heightToNormalTexture(h, size, 2.8, 1, 1),
+  };
+}
+
+/** 左下型式・証紙プレート用ステッカー（DS-A01 検定風・オリジナル表記） */
+export function createSpecPlateTexture(): CanvasTexture {
+  const w = 512;
+  const h = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+  const bg = ctx.createLinearGradient(0, 0, 0, h);
+  bg.addColorStop(0, '#c8ccd4');
+  bg.addColorStop(1, '#989da8');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, w, h);
+
+  ctx.strokeStyle = '#242730';
+  ctx.lineWidth = 8;
+  ctx.strokeRect(12, 12, w - 24, h - 24);
+  ctx.fillStyle = '#181b22';
+  ctx.fillRect(24, 24, w - 48, 54);
+  ctx.fillStyle = '#f2f4f8';
+  ctx.font = '800 32px "Arial Narrow", "Hiragino Kaku Gothic ProN", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('DAREDEMO MODEL', w / 2, 52);
+
+  ctx.fillStyle = '#14171d';
+  ctx.textAlign = 'left';
+  ctx.font = '700 26px ui-monospace, monospace';
+  ctx.fillText('TYPE   : A-TYPE 3REEL', 36, 114);
+  ctx.fillText('MODEL  : DS-A01-2026', 36, 152);
+  ctx.fillText('NO.    : 000475-810', 36, 190);
+
+  // 右下ミニ証紙風スタンプ
+  ctx.strokeStyle = '#b4231e';
+  ctx.lineWidth = 5;
+  ctx.strokeRect(w - 118, 120, 84, 84);
+  ctx.fillStyle = '#b4231e';
+  ctx.textAlign = 'center';
+  ctx.font = '800 22px "Hiragino Kaku Gothic ProN", sans-serif';
+  ctx.fillText('試作', w - 76, 148);
+  ctx.fillText('承認', w - 76, 180);
+
+  const tex = new CanvasTexture(canvas);
+  tex.colorSpace = SRGBColorSpace;
+  tex.anisotropy = 8;
+  return tex;
+}
+
 /** 発光部のにじみ用ハロー */
 export function createHaloTexture(): CanvasTexture {
   const size = 128;
@@ -349,27 +505,27 @@ export function createReelFaceplateTexture(): CanvasTexture {
   ctx.lineWidth = 2;
   for (const side of [-1, 1]) {
     ctx.beginPath();
-    ctx.moveTo(px(side * 202), py(94));
-    ctx.lineTo(px(side * 155), py(94));
-    ctx.lineTo(px(side * 155), py(-92));
-    ctx.lineTo(px(side * 202), py(-92));
+    ctx.moveTo(px(side * 202), py(rz.yTop - 4));
+    ctx.lineTo(px(side * 155), py(rz.yTop - 4));
+    ctx.lineTo(px(side * 155), py(rz.yBot + 4));
+    ctx.lineTo(px(side * 202), py(rz.yBot + 4));
     ctx.stroke();
   }
 
   // 外周ゴールド二重ピンストライプ
-  const gold = ctx.createLinearGradient(0, py(92), 0, py(-92));
+  const gold = ctx.createLinearGradient(0, py(rz.yTop - 4), 0, py(rz.yBot + 4));
   gold.addColorStop(0, '#f7df99');
   gold.addColorStop(0.45, '#b8862c');
   gold.addColorStop(1, '#e8c264');
   ctx.strokeStyle = gold;
   ctx.lineWidth = 4;
   ctx.beginPath();
-  ctx.roundRect(px(-201), py(93), 402 * scale, 186 * scale, 8 * scale);
+  ctx.roundRect(px(-201), py(rz.yTop - 4), 402 * scale, (hMm - 8) * scale, 7 * scale);
   ctx.stroke();
   ctx.lineWidth = 1.6;
   ctx.strokeStyle = 'rgba(247, 223, 153, 0.55)';
   ctx.beginPath();
-  ctx.roundRect(px(-197), py(89), 394 * scale, 178 * scale, 6 * scale);
+  ctx.roundRect(px(-197), py(rz.yTop - 8), 394 * scale, (hMm - 16) * scale, 5 * scale);
   ctx.stroke();
 
   // リール窓周囲のアクセントライン
@@ -440,8 +596,8 @@ export function createReelFaceplateTexture(): CanvasTexture {
   // 右翼: クラシック 4 号機風メタリックミニ配当表プレート
   const ptX = 154;
   const ptW = 44;
-  const ptYTop = 64;
-  const ptH = 128;
+  const ptYTop = 62;
+  const ptH = 122;
   ctx.fillStyle = '#11131a';
   ctx.strokeStyle = gold;
   ctx.lineWidth = 2.4;
@@ -489,10 +645,10 @@ export function createReelFaceplateTexture(): CanvasTexture {
   ctx.textAlign = 'center';
   ctx.fillStyle = '#a0a6b4';
   ctx.font = `700 ${Math.round(3.1 * scale)}px "Arial Narrow", Arial, sans-serif`;
-  ctx.fillText('BET 3 MAX', px(ptX + ptW / 2), py(-76));
+  ctx.fillText('BET 3 MAX', px(ptX + ptW / 2), py(-69));
   ctx.fillStyle = '#7c8290';
   ctx.font = `600 ${Math.round(2.7 * scale)}px monospace`;
-  ctx.fillText('DS-001', px(ptX + ptW / 2), py(-84));
+  ctx.fillText('DS-001', px(ptX + ptW / 2), py(-76));
 
   const tex = new CanvasTexture(canvas);
   tex.colorSpace = SRGBColorSpace;
@@ -541,20 +697,20 @@ export function createNoticeGraphicTexture(): CanvasTexture {
   // CHANCE! タイポ（極太二重縁・小窓の枠内に余裕をもって収めるサイズ）
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.font = 'italic 900 94px "Arial Narrow", Impact, sans-serif';
+  ctx.font = 'italic 900 84px "Arial Narrow", Impact, sans-serif';
   ctx.lineJoin = 'round';
-  ctx.lineWidth = 18;
+  ctx.lineWidth = 16;
   ctx.strokeStyle = '#380900';
-  ctx.strokeText('CHANCE!', w / 2, h / 2 + 4);
-  ctx.lineWidth = 7;
+  ctx.strokeText('CHANCE!', w / 2 - 2, h / 2 + 4);
+  ctx.lineWidth = 6;
   ctx.strokeStyle = '#ff6a00';
-  ctx.strokeText('CHANCE!', w / 2, h / 2 + 4);
-  const textGrad = ctx.createLinearGradient(0, 118, 0, 248);
+  ctx.strokeText('CHANCE!', w / 2 - 2, h / 2 + 4);
+  const textGrad = ctx.createLinearGradient(0, 122, 0, 242);
   textGrad.addColorStop(0, '#ffffff');
   textGrad.addColorStop(0.5, '#ffe568');
   textGrad.addColorStop(1, '#ff981e');
   ctx.fillStyle = textGrad;
-  ctx.fillText('CHANCE!', w / 2, h / 2 + 4);
+  ctx.fillText('CHANCE!', w / 2 - 2, h / 2 + 4);
 
   const tex = new CanvasTexture(canvas);
   tex.colorSpace = SRGBColorSpace;
@@ -775,8 +931,9 @@ export function drawDisplayVisor(ctx: CanvasRenderingContext2D, c: DisplayVisorC
  * リール実図柄 PNG（SYMBOL_IMAGES）を非同期ロードして合成し、完了時に onUpdate を呼ぶ。
  */
 export function createLowerPanelTexture(onUpdate: () => void): CanvasTexture {
+  // オリジナル高解像度バックライト下パネル（Zone 6: 348 × 94 mm -> 1536 × 415 px）
   const w = 1536;
-  const h = 442;
+  const h = 415;
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
@@ -854,31 +1011,31 @@ export function createLowerPanelTexture(onUpdate: () => void): CanvasTexture {
     ctx.roundRect(26, 26, w - 52, h - 52, 16);
     ctx.stroke();
 
-    // 3. 中央ロゴ（13.5° 着席視点でコンパネ顎が上端 145px を遮蔽するため、安全帯 y=152..418px に収める）
+    // 3. 中央ロゴ（13.0° 着席視点でコンパネ顎の遮蔽を避け、安全帯 y=148..395px に収める）
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.font = 'italic 900 20px "Hiragino Kaku Gothic ProN", "Yu Gothic", Arial, sans-serif';
+    ctx.font = 'italic 900 19px "Hiragino Kaku Gothic ProN", "Yu Gothic", Arial, sans-serif';
     ctx.fillStyle = '#ffe59c';
-    ctx.fillText('— CLASSIC A-TYPE MACHINE —', w / 2, 166);
+    ctx.fillText('— CLASSIC A-TYPE MACHINE —', w / 2, 160);
 
-    ctx.font = '900 64px "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", sans-serif';
+    ctx.font = '900 60px "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", sans-serif';
     ctx.lineJoin = 'round';
-    ctx.lineWidth = 14;
+    ctx.lineWidth = 13;
     ctx.strokeStyle = '#1b0704';
-    ctx.strokeText('負けるな！サルドラちゃん', w / 2, 216);
+    ctx.strokeText('負けるな！サルドラちゃん', w / 2, 206);
     ctx.lineWidth = 6;
     ctx.strokeStyle = '#c61f16';
-    ctx.strokeText('負けるな！サルドラちゃん', w / 2, 216);
-    const logoGrad = ctx.createLinearGradient(0, 184, 0, 248);
+    ctx.strokeText('負けるな！サルドラちゃん', w / 2, 206);
+    const logoGrad = ctx.createLinearGradient(0, 176, 0, 236);
     logoGrad.addColorStop(0, '#fffce0');
     logoGrad.addColorStop(0.48, '#ffd248');
     logoGrad.addColorStop(1, '#ff7e18');
     ctx.fillStyle = logoGrad;
-    ctx.fillText('負けるな！サルドラちゃん', w / 2, 216);
+    ctx.fillText('負けるな！サルドラちゃん', w / 2, 206);
 
     // 4. 下部配当表プレート帯（実図柄入り）
-    const stripY = 262;
-    const stripH = 148;
+    const stripY = 248;
+    const stripH = 140;
     ctx.fillStyle = 'rgba(5, 7, 16, 0.9)';
     ctx.strokeStyle = gold;
     ctx.lineWidth = 4;

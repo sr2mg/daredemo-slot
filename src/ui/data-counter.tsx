@@ -24,7 +24,7 @@ export function DataLampBar({
 
   return (
     <div className="data-lamp-bar" aria-label="データカウンタ">
-      <div className="lamp-status-list">
+      <div className={`lamp-status-list ${statusChips.length === 0 ? 'is-idle' : ''}`}>
         {statusChips.length > 0 ? (
           statusChips.map((chip) => (
             <span key={chip.text} className={`lamp-status-pill tone-${chip.tone}`}>
