@@ -166,10 +166,21 @@ export interface CarryoverDef {
 
 // ===== 機種定義 =====
 
+export interface BetModeDef {
+  bet: number;
+  lottery: {
+    base: readonly WeightedEntry[];
+    settingOverrides?: Record<string, readonly WeightedEntry[]>;
+  };
+  payoutOverrides?: Record<RoleId, number>;
+}
+
 export interface MachineDef {
   name: string;
   /** 1 ゲームの投入枚数 */
   bet: number;
+  /** 複数規定数（任意切替）の定義。省略時は単一規定数（bet 固定） */
+  betModes?: readonly BetModeDef[];
   /** リール 1 本のコマ数 */
   frames: number;
   /** [リール][コマ] の図柄。全リール同じコマ数 */
@@ -255,12 +266,16 @@ export interface EngineState {
   mode: string | null;
   /** 前ゲームがリプレイ入賞（次ゲームは投入 0） */
   pendingRebet: boolean;
+  /** 直前ゲームの規定数（再遊技時はこの規定数を維持する） */
+  lastBet?: number;
 }
 
 /** コアが 1 ゲームごとに発行する読み取り専用イベント（docs/design/00-overview.md） */
 export interface GameEvent {
   /** 実際に投入された枚数（再遊技は 0） */
   bet: number;
+  /** 当該ゲームで有効だった規定数（再遊技でも直前の規定数を保持） */
+  betMode?: number;
   /** 当該ゲームの抽選結果（役 ID の集合） */
   flags: readonly RoleId[];
   /** このゲームでキューに積まれたボーナス */

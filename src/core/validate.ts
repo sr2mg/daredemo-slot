@@ -118,6 +118,16 @@ export function checkLayout(machine: MachineDef): LayoutReport {
       flagSets.set([...entry.roles].sort().join(','), entry.roles);
     }
   }
+  for (const mode of machine.betModes ?? []) {
+    for (const entry of mode.lottery.base) {
+      flagSets.set([...entry.roles].sort().join(','), entry.roles);
+    }
+    for (const overrides of Object.values(mode.lottery.settingOverrides ?? {})) {
+      for (const entry of overrides) {
+        flagSets.set([...entry.roles].sort().join(','), entry.roles);
+      }
+    }
+  }
 
   let kickViolations = 0;
   let replayMisses = 0;
@@ -297,26 +307,89 @@ export function validateMachine(def: MachineDef): { errors: string[]; warnings: 
       err(`${label}: 重み合計が 65536 を超えています (${total}) → 合計で ${total - 65536} ぶん重みを減らしてください`);
     }
   };
-  checkTable('lottery.base', def.lottery?.base ?? []);
   for (const [key, table] of Object.entries(def.tables ?? {})) checkTable(`tables.${key}`, table);
 
   const settings = def.lottery?.settings ?? 1;
   if (!Number.isInteger(settings) || settings < 1 || settings > 6) err('lottery.settings は 1〜6 が必要です');
-  for (const [settingKey, overrides] of Object.entries(def.lottery?.settingOverrides ?? {})) {
-    const n = Number(settingKey);
-    if (!Number.isInteger(n) || n < 2 || n > settings) {
-      err(`settingOverrides のキー ${settingKey} が不正です（2〜${settings}）`);
+
+  const keyOfRoles = (roles: readonly string[]) => [...roles].sort().join(',');
+  const checkLotteryWithOverrides = (
+    label: string,
+    lottery: { base: readonly { roles: readonly string[]; weight: number }[]; settingOverrides?: Record<string, readonly { roles: readonly string[]; weight: number }[]> },
+  ) => {
+    checkTable(`${label}.base`, lottery.base ?? []);
+    const mergedBySetting: { setting: number; merged: Map<string, number> }[] = [
+      { setting: 1, merged: new Map((lottery.base ?? []).map((e) => [keyOfRoles(e.roles), e.weight])) },
+    ];
+    for (const [settingKey, overrides] of Object.entries(lottery.settingOverrides ?? {})) {
+      const n = Number(settingKey);
+      if (!Number.isInteger(n) || n < 2 || n > settings) {
+        err(`${label}.settingOverrides のキー ${settingKey} が不正です（2〜${settings}）`);
+      }
+      // 上書き後の合計はエンジンでは検査されないため、ここで実際に合成して検証する
+      const merged = new Map((lottery.base ?? []).map((e) => [keyOfRoles(e.roles), e.weight]));
+      for (const entry of overrides) {
+        if (entry.weight < 0) err(`${label}.settingOverrides[${settingKey}]: 負の重みがあります`);
+        merged.set(keyOfRoles(entry.roles), entry.weight);
+        for (const id of entry.roles) {
+          if (!roleIds.has(id)) err(`${label}.settingOverrides[${settingKey}]: 未定義の役 ${id}`);
+        }
+      }
+      const total = [...merged.values()].reduce((a, b) => a + b, 0);
+      if (total > 65536) {
+        err(`${label} 設定${settingKey}: 重み合計が 65536 を超えています (${total}) → 合計で ${total - 65536} ぶん重みを減らしてください`);
+      }
+      mergedBySetting.push({ setting: n, merged });
     }
-    // 上書き後の合計はエンジンでは検査されないため、ここで実際に合成して検証する
-    const key = (roles: readonly string[]) => [...roles].sort().join(',');
-    const merged = new Map((def.lottery?.base ?? []).map((e) => [key(e.roles), e.weight]));
-    for (const entry of overrides) {
-      merged.set(key(entry.roles), entry.weight);
-      for (const id of entry.roles) if (!roleIds.has(id)) err(`settingOverrides[${settingKey}]: 未定義の役 ${id}`);
+    // RT 適用後の重み合計が 65536 を超えないかチェック
+    for (const rt of def.rtStates ?? []) {
+      for (const { setting, merged } of mergedBySetting) {
+        let total = 0;
+        for (const [k, w] of merged) {
+          const isSingle = !k.includes(',') && k.length > 0;
+          const rw = isSingle ? rt.replayWeights[k] : undefined;
+          total += rw !== undefined ? rw : w;
+        }
+        if (total > 65536) {
+          err(`${label} 設定${setting} RT「${rt.id}」: 重み合計が 65536 を超えています (${total}) → 合計で ${total - 65536} ぶん重みを減らしてください`);
+        }
+      }
     }
-    const total = [...merged.values()].reduce((a, b) => a + b, 0);
-    if (total > 65536) {
-      err(`設定${settingKey}: 重み合計が 65536 を超えています (${total}) → 合計で ${total - 65536} ぶん重みを減らしてください`);
+  };
+
+  checkLotteryWithOverrides('lottery', def.lottery ?? { base: [] });
+
+  if (def.betModes !== undefined) {
+    if (!Array.isArray(def.betModes) || def.betModes.length === 0) {
+      err('betModes を指定する場合は 1 件以上の定義が必要です');
+    } else {
+      const seenBets = new Set<number>();
+      for (const [idx, mode] of def.betModes.entries()) {
+        if (!Number.isInteger(mode.bet) || mode.bet < 1 || mode.bet > 3) {
+          err(`betModes[${idx}].bet は 1〜3 の整数が必要です`);
+        } else if (seenBets.has(mode.bet)) {
+          err(`betModes に重複する規定数があります: ${mode.bet}枚`);
+        } else {
+          seenBets.add(mode.bet);
+        }
+        checkLotteryWithOverrides(`betModes[${mode.bet}枚].lottery`, mode.lottery ?? { base: [] });
+        for (const [roleId, payout] of Object.entries(mode.payoutOverrides ?? {})) {
+          const role = (def.roles ?? []).find((r) => r.id === roleId);
+          if (!role) {
+            err(`betModes[${mode.bet}枚].payoutOverrides: 未定義の役 ${roleId}`);
+          } else {
+            if (typeof payout !== 'number' || !Number.isFinite(payout) || payout < 0 || payout > 15) {
+              err(`betModes[${mode.bet}枚].payoutOverrides.${roleId} は 0〜15 枚の範囲が必要です`);
+            }
+            if (role.kind === 'replay' && payout !== 0) {
+              err(`betModes[${mode.bet}枚].payoutOverrides: リプレイ役 ${roleId} の払い出しは 0 にしてください`);
+            }
+          }
+        }
+      }
+      if (!seenBets.has(def.bet)) {
+        err(`betModes に既定の bet（${def.bet}枚）が含まれていません`);
+      }
     }
   }
 

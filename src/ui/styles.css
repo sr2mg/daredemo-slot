@@ -417,6 +417,36 @@ button:disabled {
   animation: nav-blink 0.5s step-end infinite alternate;
 }
 
+.bet-mode-bar {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.bet-mode-btn {
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid #4a4a6a;
+  background: #222233;
+  color: #cfd3e6;
+  font-size: 13px;
+  font-weight: bold;
+  cursor: pointer;
+}
+
+.bet-mode-btn-active {
+  background: #ffb300;
+  border-color: #ffe082;
+  color: #17171f;
+  box-shadow: 0 0 10px rgba(255, 179, 0, 0.45);
+}
+
+.bet-mode-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 @keyframes nav-blink {
   from {
     background: #ffd54f;

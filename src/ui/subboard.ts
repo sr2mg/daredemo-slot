@@ -1,3 +1,4 @@
+import { hasMultipleBets } from '../core/bet-modes.js';
 import { Xoshiro128 } from '../core/rng.js';
 import type { Rng } from '../core/rng.js';
 import type { EngineState, GameEvent, MachineDef, RoleId } from '../core/types.js';
@@ -179,8 +180,17 @@ export class Subboard {
       this.fourthSymbol = honest;
       this.fourthFlash = this.chance(rare ? 0.25 : honest === 'blank' ? 1 / 64 : 1 / 48);
       if (this.fourthFlash) sfx.push('yokokuWeak'); // 点滅 = チャンス（ガセ込み）の弱予告
+      if (hasMultipleBets(this.machine)) {
+        if (engine.rt !== null) {
+          this.zone = { label: '⚡ RT中！3枚掛けチャンス！', level: 3, rainbow: true };
+          if (event.rtEntered !== null) this.setCutin('⚡ RT突入！3枚掛けに切替！');
+        } else {
+          this.zone = null;
+        }
+      }
       return;
     }
+    if (hasMultipleBets(this.machine)) this.zone = null;
 
     // 成立ゲーム: 告知タイミング抽選（即 40% / 1G 25% / 2G 20% / 3G 10% / 4G 5%）
     if (event.queuedBonus !== null && this.bonusKind(event.queuedBonus) !== 'sb') {

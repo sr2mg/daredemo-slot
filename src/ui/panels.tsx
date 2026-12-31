@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { availableBets, hasMultipleBets } from '../core/bet-modes.js';
 import { planCompliance, RULESETS } from '../core/compliance.js';
 import type { ComplianceResult, RulesetId } from '../core/compliance.js';
 import { runComplianceParallel } from './compliance-runner.js';
@@ -14,6 +15,7 @@ const STRATEGY_LABEL: Record<StrategyName, string> = {
   naive: '適当打ち',
   navFollow: 'ナビ追従',
   perfect: '完全打ち',
+  betSwitch: '切替（パロンド打ち）',
 };
 
 /**
@@ -94,19 +96,38 @@ export function SpecPanel({ machine }: { machine: MachineDef }) {
   const [games, setGames] = useState(100_000);
   const [setting, setSetting] = useState(1);
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<Partial<Record<StrategyName, SimResult>> | null>(null);
+  const [result, setResult] = useState<Record<string, SimResult> | null>(null);
   const settings = machine.lottery.settings ?? 1;
+  const multiBet = hasMultipleBets(machine);
+  const bets = availableBets(machine);
 
-  // ナビ層のある機種は「ナビ追従（AT の実戦値）」も測る
-  const strategies: StrategyName[] = machine.nav ? ['naive', 'navFollow', 'perfect'] : ['naive', 'perfect'];
+  const columns: { key: string; label: string; strategy: StrategyName; fixedBet?: number }[] = multiBet
+    ? [
+        ...bets.flatMap((b) => [
+          { key: `naive:${b}`, label: `${b}枚固定(適当)`, strategy: 'naive' as const, fixedBet: b },
+          { key: `perfect:${b}`, label: `${b}枚固定(完全)`, strategy: 'perfect' as const, fixedBet: b },
+        ]),
+        { key: 'betSwitch', label: '切替（パロンド打ち）', strategy: 'betSwitch' as const },
+      ]
+    : (machine.nav ? (['naive', 'navFollow', 'perfect'] as const) : (['naive', 'perfect'] as const)).map((s) => ({
+        key: s,
+        label: STRATEGY_LABEL[s],
+        strategy: s,
+      }));
 
   const run = () => {
     setBusy(true);
     setTimeout(() => {
       const seed = Date.now() >>> 0;
-      const results: Partial<Record<StrategyName, SimResult>> = {};
-      for (const strategy of strategies) {
-        results[strategy] = simulate(machine, { games, strategy, seed, setting });
+      const results: Record<string, SimResult> = {};
+      for (const col of columns) {
+        results[col.key] = simulate(machine, {
+          games,
+          strategy: col.strategy,
+          seed,
+          setting,
+          fixedBet: col.fixedBet,
+        });
       }
       setResult(results);
       setBusy(false);
@@ -114,6 +135,9 @@ export function SpecPanel({ machine }: { machine: MachineDef }) {
   };
 
   const bonusIds = machine.bonuses.map((b) => b.id);
+  const maxFixedPerfect = multiBet
+    ? Math.max(...bets.map((b) => result?.[`perfect:${b}`]?.payoutRate ?? 0))
+    : 0;
 
   return (
     <details className="panel" open>
@@ -144,37 +168,39 @@ export function SpecPanel({ machine }: { machine: MachineDef }) {
               <thead>
                 <tr>
                   <th></th>
-                  {strategies.map((s) => (
-                    <th key={s}>{STRATEGY_LABEL[s]}</th>
+                  {columns.map((col) => (
+                    <th key={col.key}>{col.label}</th>
                   ))}
                 </tr>
               </thead>
               <tbody>
                 <tr>
                   <td>機械割</td>
-                  {strategies.map((s) => (
-                    <td key={s}>{((result[s]?.payoutRate ?? 0) * 100).toFixed(1)}%</td>
+                  {columns.map((col) => (
+                    <td key={col.key}>{((result[col.key]?.payoutRate ?? 0) * 100).toFixed(1)}%</td>
                   ))}
                 </tr>
                 {bonusIds.map((id) => (
                   <tr key={id}>
                     <td>{id}</td>
-                    {strategies.map((s) => (
-                      <td key={s}>{oneIn(result[s]?.games ?? 0, result[s]?.bonusStarts[id] ?? 0)}</td>
+                    {columns.map((col) => (
+                      <td key={col.key}>{oneIn(result[col.key]?.games ?? 0, result[col.key]?.bonusStarts[id] ?? 0)}</td>
                     ))}
                   </tr>
                 ))}
                 <tr>
                   <td>リプレイ</td>
-                  {strategies.map((s) => (
-                    <td key={s}>{oneIn(result[s]?.games ?? 0, result[s]?.replayCount ?? 0)}</td>
+                  {columns.map((col) => (
+                    <td key={col.key}>{oneIn(result[col.key]?.games ?? 0, result[col.key]?.replayCount ?? 0)}</td>
                   ))}
                 </tr>
                 {machine.nav && (
                   <tr>
                     <td>AT 滞在率</td>
-                    {strategies.map((s) => (
-                      <td key={s}>{(((result[s]?.atGames ?? 0) / (result[s]?.games ?? 1)) * 100).toFixed(1)}%</td>
+                    {columns.map((col) => (
+                      <td key={col.key}>
+                        {(((result[col.key]?.atGames ?? 0) / (result[col.key]?.games ?? 1)) * 100).toFixed(1)}%
+                      </td>
                     ))}
                   </tr>
                 )}
@@ -182,9 +208,16 @@ export function SpecPanel({ machine }: { machine: MachineDef }) {
             </table>
           </div>
         )}
-        {result && result.naive && result.perfect && (
+        {result && !multiBet && result.naive && result.perfect && (
           <p className="panel-note">
             完全打ちとの差 {((result.perfect.payoutRate - result.naive.payoutRate) * 100).toFixed(1)}pt が技術介入度（ナビ・目押し）の指標
+          </p>
+        )}
+        {result && multiBet && result.betSwitch && (
+          <p className="panel-note">
+            単一規定数固定（完全打ち最高 {(maxFixedPerfect * 100).toFixed(1)}%）に対し、規定数切替（パロンド打ち）は{' '}
+            {(result.betSwitch.payoutRate * 100).toFixed(1)}%（差{' '}
+            {((result.betSwitch.payoutRate - maxFixedPerfect) * 100).toFixed(1)}pt）
           </p>
         )}
       </div>
@@ -200,25 +233,31 @@ export function CompliancePanel({ machine }: { machine: MachineDef }) {
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [results, setResults] = useState<ComplianceResult[]>([]);
   const settings = machine.lottery.settings ?? 1;
+  const multiBet = hasMultipleBets(machine);
 
   const run = () => {
     setBusy(true);
     setResults([]);
     setProgress(null);
     const targets = setting === 'all' ? Array.from({ length: settings }, (_, i) => i + 1) : [setting];
+    const bets: (number | undefined)[] = multiBet ? availableBets(machine) : [undefined];
     const seed = Date.now() >>> 0;
     void (async () => {
       try {
         // Worker プールで並列実行（メインスレッドを塞がないので試験中も操作できる）
         const perSetting = planCompliance({ ruleset, mode }).tasks.length;
-        const total = perSetting * targets.length;
+        const total = perSetting * targets.length * bets.length;
         let doneBase = 0;
         for (const s of targets) {
-          const result = await runComplianceParallel(machine, { ruleset, setting: s, mode, seed }, (done) =>
-            setProgress({ done: doneBase + done, total }),
-          );
-          doneBase += perSetting;
-          setResults((prev) => [...prev, result]);
+          for (const bet of bets) {
+            const result = await runComplianceParallel(
+              machine,
+              { ruleset, setting: s, bet, mode, seed },
+              (done) => setProgress({ done: doneBase + done, total }),
+            );
+            doneBase += perSetting;
+            setResults((prev) => [...prev, result]);
+          }
         }
       } finally {
         setBusy(false);
@@ -272,19 +311,36 @@ export function CompliancePanel({ machine }: { machine: MachineDef }) {
         </div>
         {results.length > 0 && (
           <div data-testid="compliance-result">
+            {multiBet && (
+              <p className="panel-note">
+                ※別表第五の試験は規定数ごとに固定して評価されます。実戦の規定数切替（パロンド打ち）は「スペック実測」で確認できます。
+              </p>
+            )}
             {results.length > 1 && (
               <p className={results.every((r) => r.pass) ? 'badge-ok' : 'badge-ng'}>
                 {results.every((r) => r.pass)
-                  ? `✓ 全設定で${RULESETS[ruleset].label}に適合`
-                  : `✗ 不適合の設定があります: ${results.filter((r) => !r.pass).map((r) => `設定${r.setting}`).join('・')}`}
+                  ? multiBet
+                    ? `✓ 全設定・全規定数で${RULESETS[ruleset].label}に適合`
+                    : `✓ 全設定で${RULESETS[ruleset].label}に適合`
+                  : multiBet
+                    ? `✗ 不適合の設定・規定数があります: ${results
+                        .filter((r) => !r.pass)
+                        .map((r) => `設定${r.setting}${r.bet !== undefined ? `・${r.bet}枚` : ''}`)
+                        .join(' / ')}`
+                    : `✗ 不適合の設定があります: ${results.filter((r) => !r.pass).map((r) => `設定${r.setting}`).join('・')}`}
               </p>
             )}
-            {results.map((result) => (
-              <div key={result.setting}>
+            {results.map((result) => {
+              const scope =
+                result.bet !== undefined
+                  ? `設定${result.setting}・${result.bet}枚掛け固定`
+                  : `設定${result.setting}`;
+              return (
+              <div key={`${result.setting}-${result.bet ?? 'default'}`}>
                 <p className={result.pass ? 'badge-ok' : 'badge-ng'}>
                   {result.pass
-                    ? `✓ ${RULESETS[result.ruleset].label}に適合（設定${result.setting}）`
-                    : `✗ ${RULESETS[result.ruleset].label}に不適合（設定${result.setting}）`}
+                    ? `✓ ${RULESETS[result.ruleset].label}に適合（${scope}）`
+                    : `✗ ${RULESETS[result.ruleset].label}に不適合（${scope}）`}
                 </p>
                 <div className="table-scroll">
                   <table className="spec-table">
@@ -311,7 +367,8 @@ export function CompliancePanel({ machine }: { machine: MachineDef }) {
                   </table>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

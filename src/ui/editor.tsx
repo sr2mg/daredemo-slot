@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { availableBets, hasMultipleBets } from '../core/bet-modes.js';
 import { checkCompliance, RULESETS } from '../core/compliance.js';
 import { simulate } from '../core/sim.js';
 import type { MachineDef } from '../core/types.js';
@@ -113,25 +114,30 @@ function runPipeline(def: MachineDef, withCompliance: boolean): ValidationView {
       compliance = { pass: true, lines: [] };
       const settings = def.lottery.settings ?? 1;
       const targets = settings > 1 ? [1, settings] : [1];
+      const bets: (number | undefined)[] = hasMultipleBets(def) ? availableBets(def) : [undefined];
       for (const setting of targets) {
-        const result = checkCompliance(def, {
-          setting,
-          seed: 20260703,
-          trialsOverride: { 400: 5, 6000: 2, 17500: 1 },
-        });
-        if (result.pass) continue;
-        compliance.pass = false;
-        for (const span of result.spans) {
-          if (span.pass) continue;
-          if (span.min !== undefined && span.naive.min < span.min) {
-            compliance.lines.push(
-              `設定${setting}: ${span.games.toLocaleString()}G の適当打ち ${(span.naive.min * 100).toFixed(1)}% が下限 ${span.min * 100}% 割れ → もっと甘く（ベルや払い出しを増やす・ボーナスを軽くする）`,
-            );
-          }
-          if (span.max !== undefined && span.perfect.max >= span.max) {
-            compliance.lines.push(
-              `設定${setting}: ${span.games.toLocaleString()}G の完全打ち ${(span.perfect.max * 100).toFixed(1)}% が上限 ${span.max * 100}% 超え → もっと辛く（ベルやボーナスを減らす）`,
-            );
+        for (const bet of bets) {
+          const result = checkCompliance(def, {
+            setting,
+            bet,
+            seed: 20260703,
+            trialsOverride: { 400: 5, 6000: 2, 17500: 1 },
+          });
+          if (result.pass) continue;
+          compliance.pass = false;
+          const label = bet !== undefined ? `設定${setting}・${bet}枚` : `設定${setting}`;
+          for (const span of result.spans) {
+            if (span.pass) continue;
+            if (span.min !== undefined && span.naive.min < span.min) {
+              compliance.lines.push(
+                `${label}: ${span.games.toLocaleString()}G の適当打ち ${(span.naive.min * 100).toFixed(1)}% が下限 ${span.min * 100}% 割れ → もっと甘く（ベルや払い出しを増やす・ボーナスを軽くする）`,
+              );
+            }
+            if (span.max !== undefined && span.perfect.max >= span.max) {
+              compliance.lines.push(
+                `${label}: ${span.games.toLocaleString()}G の完全打ち ${(span.perfect.max * 100).toFixed(1)}% が上限 ${span.max * 100}% 超え → もっと辛く（ベルやボーナスを減らす）`,
+              );
+            }
           }
         }
       }

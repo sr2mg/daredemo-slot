@@ -1,3 +1,4 @@
+import { payoutFor } from './bet-modes.js';
 import { patternKey, winsAt } from './judge.js';
 import type { FlagSet, MachineDef, RoleDef, RoleId, StopEvent } from './types.js';
 
@@ -40,7 +41,7 @@ export class ControlContext {
   private readonly guaranteedMemo = new Map<RoleId, Int8Array>();
   private readonly possibleMemo = new Map<RoleId, Int8Array>();
 
-  constructor(machine: MachineDef, active: FlagSet) {
+  constructor(machine: MachineDef, active: FlagSet, bet?: number) {
     this.machine = machine;
     this.active = active;
     this.nReels = machine.strips.length;
@@ -56,7 +57,7 @@ export class ControlContext {
     const replays = activeRoles.filter((r) => r.kind === 'replay');
     const smalls = activeRoles
       .filter((r) => r.kind === 'small')
-      .sort((a, b) => b.payout - a.payout);
+      .sort((a, b) => payoutFor(machine, b, bet) - payoutFor(machine, a, bet));
     const bonuses = activeRoles.filter((r) => r.kind === 'bonus');
     const rest = machine.priority === 'bonus-first' ? [...bonuses, ...smalls] : [...smalls, ...bonuses];
     this.targets = [...replays, ...rest].map((r) => r.id);

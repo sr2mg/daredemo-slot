@@ -1,3 +1,4 @@
+import { payoutFor } from './bet-modes.js';
 import { initialState, resolveTable } from './game.js';
 import type { LidRelease, MachineDef, RoleDef, RoleId, WeightedEntry } from './types.js';
 
@@ -65,8 +66,8 @@ export interface SensitivityRow {
 const DENOM = 65536;
 
 /** 設定オーバーレイ適用後の通常時テーブル */
-export function mergedBaseTable(machine: MachineDef, setting: number): readonly WeightedEntry[] {
-  return resolveTable(machine, initialState(machine, setting));
+export function mergedBaseTable(machine: MachineDef, setting: number, bet?: number): readonly WeightedEntry[] {
+  return resolveTable(machine, initialState(machine, setting), bet);
 }
 
 export function toProbRows(table: readonly WeightedEntry[]): RoleProbRow[] {
@@ -83,6 +84,8 @@ function rolesById(machine: MachineDef): Map<RoleId, RoleDef> {
 export interface EstimateOptions {
   /** checkLayout の実測引き込み率（役 ID → 単独成立時の適当打ち入賞率）。宣言値より正確 */
   measuredPullIn?: Record<RoleId, number>;
+  /** 複数規定数機種で対象とする規定数 */
+  bet?: number;
 }
 
 /** 単独成立時の入賞率（適当打ち）。実測値があればそちらを使う */
@@ -97,18 +100,25 @@ function naiveHitRate(role: RoleDef, opts: EstimateOptions): number {
  * 打ち分け役（押し順ベル等）は適当打ちで 1/リール数 の正解率、
  * 不正解時は onMiss の減額役（またはゼロ）とする。
  */
-function rolePayoutEv(machine: MachineDef, role: RoleDef, strategy: SpecStrategyName, opts: EstimateOptions): number {
+function rolePayoutEv(
+  machine: MachineDef,
+  role: RoleDef,
+  strategy: SpecStrategyName,
+  opts: EstimateOptions,
+  bet: number,
+): number {
   const byId = rolesById(machine);
+  const payout = payoutFor(machine, role, bet);
   if (role.nav) {
-    if (strategy === 'perfect') return role.payout;
+    if (strategy === 'perfect') return payout;
     const nReels = machine.strips.length;
-    const correct = role.payout / nReels;
+    const correct = payout / nReels;
     const missRole = role.nav.onMiss.type === 'reduced' ? byId.get(role.nav.onMiss.roleRef) : undefined;
-    const missPayout = missRole ? missRole.payout * naiveHitRate(missRole, opts) : 0;
+    const missPayout = missRole ? payoutFor(machine, missRole, bet) * naiveHitRate(missRole, opts) : 0;
     return correct + (missPayout * (nReels - 1)) / nReels;
   }
   const hit = strategy === 'perfect' ? 1 : naiveHitRate(role, opts);
-  return role.payout * hit;
+  return payout * hit;
 }
 
 interface TableEv {
@@ -125,6 +135,7 @@ function tableEv(
   table: readonly WeightedEntry[],
   strategy: SpecStrategyName,
   opts: EstimateOptions,
+  bet: number,
 ): TableEv {
   const byId = rolesById(machine);
   const bonusIds = new Set(machine.bonuses.map((b) => b.id));
@@ -137,7 +148,7 @@ function tableEv(
     for (const id of entry.roles) {
       const role = byId.get(id);
       if (!role || bonusIds.has(id)) continue; // ボーナス役の直接払い出しは別計上
-      out += p * rolePayoutEv(machine, role, strategy, opts);
+      out += p * rolePayoutEv(machine, role, strategy, opts, bet);
       const hit = strategy === 'perfect' ? 1 : naiveHitRate(role, opts);
       entryWinP = Math.max(entryWinP, hit);
       if (role.kind === 'replay') pReplay += p * hit;
@@ -153,10 +164,11 @@ function bonusRunEv(
   bonusId: RoleId,
   strategy: SpecStrategyName,
   opts: EstimateOptions,
+  bet: number,
 ): { games: number; outPerGame: number; pReplay: number } {
   const def = machine.bonuses.find((b) => b.id === bonusId)!;
   const table = machine.tables[def.tableRef] ?? [];
-  const ev = tableEv(machine, table, strategy, opts);
+  const ev = tableEv(machine, table, strategy, opts, bet);
   if (def.kind === 'sb') return { games: 1, outPerGame: ev.out, pReplay: ev.pReplay };
   const candidates: number[] = [];
   if (def.end.games !== undefined) candidates.push(def.end.games);
@@ -252,11 +264,11 @@ function bonusThroughput(
 
 /** 機種定義から理論スペックを近似計算する（即時） */
 export function estimateSpec(machine: MachineDef, setting = 1, opts: EstimateOptions = {}): SpecEstimate {
-  const table = mergedBaseTable(machine, setting);
+  const bet = opts.bet ?? machine.bet;
+  const table = mergedBaseTable(machine, setting, bet);
   const rows = toProbRows(table);
   const byId = rolesById(machine);
   const bonusIds = new Set(machine.bonuses.map((b) => b.id));
-  const bet = machine.bet;
 
   // ボーナスのフラグ確率 λ（重複当選エントリ含む）
   const lambda = new Map<RoleId, number>();
@@ -270,7 +282,7 @@ export function estimateSpec(machine: MachineDef, setting = 1, opts: EstimateOpt
   const missPAll = Math.max(0, (DENOM - totalWeightAll) / DENOM);
 
   const compute = (strategy: SpecStrategyName): { rate: number; bonuses: BonusSpecRow[] } => {
-    const normal = tableEv(machine, table, strategy, opts);
+    const normal = tableEv(machine, table, strategy, opts, bet);
     // 消化スループット補正を掛けた実効ボーナス頻度
     const throughput = bonusThroughput(machine, lambda, missPAll, strategy, opts);
     const lambdaEff = new Map([...lambda].map(([id, p]) => [id, p * throughput]));
@@ -333,7 +345,7 @@ export function estimateSpec(machine: MachineDef, setting = 1, opts: EstimateOpt
         0,
         ...ctDef.freeRoles.map((id) => {
           const role = byId.get(id);
-          return role ? rolePayoutEv(machine, role, strategy, opts) : 0;
+          return role ? rolePayoutEv(machine, role, strategy, opts, bet) : 0;
         }),
       );
       let cap = ctDef.end.games ?? 200;
@@ -348,7 +360,7 @@ export function estimateSpec(machine: MachineDef, setting = 1, opts: EstimateOpt
     let nonBonusOut = normal.out;
     let nonBonusReplay = normal.pReplay;
     for (const block of blocks) {
-      const ev = block.table === table ? normal : tableEv(machine, block.table, strategy, opts);
+      const ev = block.table === table ? normal : tableEv(machine, block.table, strategy, opts, bet);
       nonBonusOut += block.games * (ev.out + block.extraOut);
       nonBonusReplay += block.games * ev.pReplay;
     }
@@ -372,8 +384,9 @@ export function estimateSpec(machine: MachineDef, setting = 1, opts: EstimateOpt
     for (const def of machine.bonuses) {
       const pFlag = lambdaMix(def.id) / throughput;
       const p = lambdaMix(def.id);
-      const run = bonusRunEv(machine, def.id, strategy, opts);
-      const direct = byId.get(def.id)?.payout ?? 0; // SB の揃った瞬間の直接払い出し等
+      const run = bonusRunEv(machine, def.id, strategy, opts, bet);
+      const bonusRole = byId.get(def.id);
+      const direct = bonusRole ? payoutFor(machine, bonusRole, bet) : 0; // SB の揃った瞬間の直接払い出し等
       bonusGames += p * run.games;
       bonusOut += p * (run.games * run.outPerGame + direct);
       bonusIn += p * run.games * bet * (1 - run.pReplay);
@@ -397,9 +410,10 @@ export function estimateSpec(machine: MachineDef, setting = 1, opts: EstimateOpt
   const perfect = compute('perfect');
 
   const bonuses: BonusSpecRow[] = naive.bonuses.map((row) => {
-    const n = bonusRunEv(machine, row.id, 'naive', opts);
-    const p = bonusRunEv(machine, row.id, 'perfect', opts);
-    const direct = byId.get(row.id)?.payout ?? 0;
+    const n = bonusRunEv(machine, row.id, 'naive', opts, bet);
+    const p = bonusRunEv(machine, row.id, 'perfect', opts, bet);
+    const bonusRole = byId.get(row.id);
+    const direct = bonusRole ? payoutFor(machine, bonusRole, bet) : 0;
     return {
       ...row,
       expectedMedalsNaive: n.games * n.outPerGame + direct,

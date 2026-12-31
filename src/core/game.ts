@@ -1,3 +1,4 @@
+import { lotteryFor, payoutFor } from './bet-modes.js';
 import { ControlContext } from './control.js';
 import { patternKey, winsAt } from './judge.js';
 import { drawLottery } from './lottery.js';
@@ -47,17 +48,22 @@ export function initialState(machine?: MachineDef, setting = 1): EngineState {
     lidReleaseIn: null,
     mode: machine?.carryover.lid?.modes?.initial ?? null,
     pendingRebet: false,
+    lastBet: machine?.bet ?? 3,
   };
 }
 
 /**
  * テーブル解決規則（docs/design/02-lottery.md「基底 + オーバーレイ」）:
  * 1. 役物作動中: tableRef のテーブルを丸ごと使用
- * 2. それ以外: 基底 + RT 修飾（単独役エントリの重み差し替え）+ 内部中修飾
+ * 2. それ以外: 規定数ごとの基底 + 設定オーバーレイ + RT 修飾（単独役エントリの重み差し替え）+ 内部中修飾
  *    （キュー満杯ならボーナス役をエントリから除去。小役同居は小役のみ残す）
  * TODO: 集中・JAC のテーブル
  */
-export function resolveTable(machine: MachineDef, state: EngineState): readonly WeightedEntry[] {
+export function resolveTable(
+  machine: MachineDef,
+  state: EngineState,
+  bet?: number,
+): readonly WeightedEntry[] {
   if (state.base.type === 'bonus') {
     const def = bonusDefOf(machine, state.base.run.bonusId);
     const table = machine.tables[def.tableRef];
@@ -65,10 +71,12 @@ export function resolveTable(machine: MachineDef, state: EngineState): readonly 
     return table;
   }
 
-  let table: readonly WeightedEntry[] = machine.lottery.base;
+  const activeBet = bet ?? state.lastBet ?? machine.bet;
+  const lottery = lotteryFor(machine, activeBet);
+  let table: readonly WeightedEntry[] = lottery.base;
 
   // 設定オーバーレイ（基底 = 設定 1。docs/design/02）
-  const overrides = machine.lottery.settingOverrides?.[String(state.setting)];
+  const overrides = lottery.settingOverrides?.[String(state.setting)];
   if (overrides && overrides.length > 0) {
     const key = (roles: readonly RoleId[]) => [...roles].sort().join(',');
     const overrideMap = new Map(overrides.map((e) => [key(e.roles), e]));
@@ -124,6 +132,8 @@ export function currentRelease(machine: MachineDef, state: EngineState): LidRele
 export class GameSession {
   /** 実際に投入された枚数（再遊技は 0） */
   readonly bet: number;
+  /** 当該ゲームで有効な規定数（再遊技でも直前の規定数を維持） */
+  readonly betMode: number;
   /** 当該ゲームの抽選結果（役 ID の集合） */
   readonly flags: readonly RoleId[];
   /** 入賞制御に乗る役集合（成立フラグ + キュー先頭ボーナス）。打ち分け解決前 */
@@ -148,6 +158,8 @@ export class GameSession {
     ctxCache?: Map<string, ControlContext>,
     /** デバッグ・検証用: 内部抽選を上書きする（[] = 強制純ハズレ）。指定時は抽選乱数を消費しない */
     forceFlags?: readonly RoleId[],
+    /** 複数規定数機種で選択された規定数（再遊技時は無視し lastBet を維持） */
+    chosenBet?: number,
   ) {
     this.machine = machine;
     const s = structuredClone(state) as EngineState;
@@ -157,7 +169,10 @@ export class GameSession {
     const release = currentRelease(machine, s);
 
     // --- ベット ---
-    this.bet = s.pendingRebet ? 0 : machine.bet;
+    const effectiveBet = s.pendingRebet ? (s.lastBet ?? machine.bet) : (chosenBet ?? machine.bet);
+    this.betMode = effectiveBet;
+    this.bet = s.pendingRebet ? 0 : effectiveBet;
+    s.lastBet = effectiveBet;
     s.pendingRebet = false;
 
     // --- 蓋の解除判定 1: ゲーム数カウントダウン（レバー ON 時。解除ゲームは同ゲームから入賞可能） ---
@@ -172,7 +187,7 @@ export class GameSession {
     }
 
     // --- 内部抽選 ---
-    this.flags = forceFlags ?? drawLottery(resolveTable(machine, s), rng);
+    this.flags = forceFlags ?? drawLottery(resolveTable(machine, s, effectiveBet), rng);
 
     // --- 蓋の解除判定 2: 解除抽選（純ハズレ契機に対応するため抽選結果の後に評価） ---
     if (s.lid && release?.type === 'lottery') {
@@ -219,10 +234,11 @@ export class GameSession {
   }
 
   private ctxFor(active: ReadonlySet<RoleId>): ControlContext {
-    const key = [...active].sort().join(',');
+    const rawKey = [...active].sort().join(',');
+    const key = this.machine.betModes ? `${this.betMode}|${rawKey}` : rawKey;
     let ctx = this.ctxCache?.get(key);
     if (!ctx) {
-      ctx = new ControlContext(this.machine, active);
+      ctx = new ControlContext(this.machine, active, this.betMode);
       this.ctxCache?.set(key, ctx);
     }
     return ctx;
@@ -290,7 +306,7 @@ export class GameSession {
       const rep = ids.find((id) => this.effective.has(id)) ?? ids[0]!;
       wins.push(rep);
       const role = rolesById.get(rep)!;
-      payout += role.payout;
+      payout += payoutFor(machine, role, this.betMode);
       if (role.kind === 'replay') replayWon = true;
     }
     s.pendingRebet = replayWon;
@@ -394,6 +410,7 @@ export class GameSession {
       state: s,
       event: {
         bet: this.bet,
+        betMode: this.betMode,
         flags: this.flags,
         queuedBonus: this.queuedBonus,
         stops,
@@ -420,8 +437,10 @@ export function playGame(
   rng: Rng,
   /** 同一フラグ集合の ControlContext を跨ゲームで再利用するキャッシュ（シミュレーション高速化） */
   ctxCache?: Map<string, ControlContext>,
+  /** 複数規定数機種で選択された規定数（再遊技時は無視し lastBet を維持） */
+  chosenBet?: number,
 ): { state: EngineState; event: GameEvent } {
-  const session = new GameSession(machine, state, rng, ctxCache);
+  const session = new GameSession(machine, state, rng, ctxCache, undefined, chosenBet);
   strategy(session);
   return session.finish(rng);
 }

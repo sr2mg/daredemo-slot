@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
+import { availableBets, hasMultipleBets, lotteryFor } from '../core/bet-modes.js';
 import { GameSession, initialState } from '../core/game.js';
 import { playPerfect } from '../core/sim.js';
 import { NavLayer } from '../core/nav.js';
@@ -96,6 +97,7 @@ const ROLE_LABEL: Record<string, string> = {
   bell_weak: 'こぼしベル 1枚',
   cherry: 'チェリー 2枚',
   melon: 'スイカ 15枚',
+  rt_in: 'RT突入役 1枚',
   bb_red: 'BIG BONUS',
   rb: 'REGULAR BONUS',
   sb_kin: 'シングル 15枚',
@@ -379,6 +381,10 @@ export function App() {
   const [betDone, setBetDone] = useState(false);
   const betDoneRef = useRef(betDone);
   betDoneRef.current = betDone;
+  /** 複数規定数機種で選択中の規定数 */
+  const [selectedBet, setSelectedBet] = useState<number>(() => machines[0]!.bet);
+  const selectedBetRef = useRef(selectedBet);
+  selectedBetRef.current = selectedBet;
   const [navDisplay, setNavDisplay] = useState<NavDisplay | null>(null);
   const [atRemaining, setAtRemaining] = useState<number | null>(null);
   /** サブ基板演出層（示唆・煽り）。NavLayer と同じく読み取り専用でメインに干渉しない */
@@ -588,6 +594,7 @@ export function App() {
     setAtRemaining(null);
     setAtMode(next.nav ? (navRef.current?.atMode ?? null) : null);
     setBetDone(false);
+    setSelectedBet(next.bet);
     sfxRef.current?.stopBgm();
     saveStored(MACHINE_KEY, next.name); // 再訪時に同じ台へ座り直す
   }, [stopPayout]);
@@ -638,13 +645,32 @@ export function App() {
     setBetDone(true);
   }, [playSfx]);
 
+  /** 規定数（1〜3枚掛け）切替。複数規定数機種で再遊技待ちでない待機中のみ有効 */
+  const selectBetMode = useCallback(
+    (bet: number) => {
+      if (phaseRef.current !== 'ready' || engineRef.current.pendingRebet) return;
+      if (!availableBets(machineRef.current).includes(bet)) return;
+      selectedBetRef.current = bet;
+      setSelectedBet(bet);
+      playSfx('bet');
+    },
+    [playSfx],
+  );
+
   const pullLever = useCallback(() => {
     if (phaseRef.current !== 'ready') return;
     stopPayout(true); // 払い出しの刻みが残っていれば一括で入れてから次ゲーム
     // 強制フラグ（教材モード）: 次の 1 ゲームだけ抽選を上書き
     const sel = forceSelRef.current;
     const forceFlags = sel === '' ? undefined : sel === FORCE_PURE_MISS ? [] : sel.split('+');
-    const session = new GameSession(machineRef.current, engineRef.current, rngRef.current, undefined, forceFlags);
+    const session = new GameSession(
+      machineRef.current,
+      engineRef.current,
+      rngRef.current,
+      undefined,
+      forceFlags,
+      selectedBetRef.current,
+    );
     if (session.bet > creditRef.current) {
       playSfx('error'); // クレジット不足 = 操作拒否
       return;
@@ -778,7 +804,7 @@ export function App() {
         // 払い出し音は状態と額で分ける。賭け枚数以下の払い出しは「勝ちに偽装された負け」なので
         // 祝福音ではなく受領の確認音だけにする（負けを勝ちに見せない）
         const inBonus = state.base.type === 'bonus' || state.ct !== null || (navRef.current?.atActive ?? false);
-        coinSfx = inBonus ? 'payoutBonus' : event.payout < session.bet ? 'payoutLow' : 'payout';
+        coinSfx = inBonus ? 'payoutBonus' : event.payout < session.betMode ? 'payoutLow' : 'payout';
         batch.push(coinSfx);
       }
       // クレジットは 1 枚ずつ刻む。ファンファーレが払い出し音を消すとき（planSfxBatch）は数字だけ進む
@@ -788,7 +814,13 @@ export function App() {
         batch.push('kyuin');
       }
       if (event.lidReleased) batch.push('siren');
-      if (event.ctEntered || navNotes.some((n) => n.includes('AT 突入'))) batch.push('rush');
+      if (
+        event.ctEntered ||
+        navNotes.some((n) => n.includes('AT 突入')) ||
+        (event.rtEntered !== null && hasMultipleBets(machineRef.current))
+      ) {
+        batch.push('rush');
+      }
       if (subFxOnRef.current) {
         parts.push(...subFx.notes);
         batch.push(...subFx.sfx); // 告知モードのキュインと重なっても planSfxBatch が 1 回にまとめる
@@ -884,7 +916,15 @@ export function App() {
     (bonusId: string) => {
       if (phaseRef.current !== 'ready') return;
       const playOnce = (engine: EngineState, forceFlags: string[]) => {
-        const session = new GameSession(machineRef.current, engine, rngRef.current, undefined, forceFlags);
+        const maxBet = Math.max(...availableBets(machineRef.current));
+        const session = new GameSession(
+          machineRef.current,
+          engine,
+          rngRef.current,
+          undefined,
+          forceFlags,
+          maxBet,
+        );
         if (session.bet > creditRef.current) return null; // クレジット不足
         sessionRef.current = session;
         setBetDone(false);
@@ -1018,10 +1058,15 @@ export function App() {
       else if (e.key === 'k') stopReel(1);
       else if (e.key === 'l') stopReel(2);
       else if (e.key === 'b') pressBet();
+      else if (e.key === '1' || e.key === '2' || e.key === '3') {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        selectBetMode(Number(e.key));
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [pullLever, stopReel, pressBet]);
+  }, [pullLever, stopReel, pressBet, selectBetMode]);
 
   // 告知ランプ: SB 以外のボーナスがキューにあるとき、モードに応じて点灯。
   // サブ基板演出（完全告知・放出ゾーン）の点灯要求は OR で重ねる
@@ -1031,7 +1076,8 @@ export function App() {
     (noticeMode === 'flag' ? pendingBonus : noticeMode === 'release' ? pendingBonus && !engine.lid : false) ||
     (subFxOn && subView.lamp);
   const lampRainbow = subFxOn && subView.zone?.rainbow === true;
-  const cabinetLamps = statusLamps({ phase, betDone, pendingRebet: engine.pendingRebet, bet: machine.bet });
+  const activeBet = engine.pendingRebet ? (engine.lastBet ?? machine.bet) : selectedBet;
+  const cabinetLamps = statusLamps({ phase, betDone, pendingRebet: engine.pendingRebet, bet: activeBet });
 
   // 筐体ビューへ表示内容を渡す（毎レンダリング。ビュー側は次の 1 フレームにまとめて描く）
   useEffect(() => {
@@ -1397,6 +1443,25 @@ export function App() {
             )}
           </div>
 
+          {hasMultipleBets(machine) && (
+            <div className="bet-mode-bar" role="group" aria-label="規定数切替" data-testid="bet-mode-bar">
+              {availableBets(machine).map((b) => (
+                <button
+                  key={b}
+                  type="button"
+                  className={`bet-mode-btn ${activeBet === b ? 'bet-mode-btn-active' : ''}`}
+                  onClick={() => selectBetMode(b)}
+                  disabled={phase !== 'ready' || engine.pendingRebet}
+                  aria-pressed={activeBet === b}
+                  data-testid={`bet-mode-${b}`}
+                  title={engine.pendingRebet ? '再遊技中は直前の規定数に固定されます' : `${b}枚掛けに切り替えます（キー ${b}）`}
+                >
+                  {b}枚掛け ({b})
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="key-bar" aria-label="キーボード操作ガイド">
             <span className={`key-chip ${betKeyReady ? 'key-amber' : ''}`}>
               <kbd>B</kbd> {engine.pendingRebet ? '再遊技' : betDone ? 'BET済' : 'BET'}
@@ -1498,7 +1563,7 @@ export function App() {
                       >
                         <option value="">なし（通常抽選）</option>
                         <option value={FORCE_PURE_MISS}>純ハズレ</option>
-                        {machine.lottery.base.map((entry) => {
+                        {lotteryFor(machine, activeBet).base.map((entry) => {
                           const value = entry.roles.join('+');
                           return (
                             <option key={value} value={value}>

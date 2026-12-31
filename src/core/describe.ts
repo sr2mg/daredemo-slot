@@ -1,3 +1,4 @@
+import { availableBets, hasMultipleBets } from './bet-modes.js';
 import { estimateSpec, formatOneIn, formatPct } from './spec.js';
 import type { EstimateOptions } from './spec.js';
 import type { LidRelease, MachineDef, RoleDef, RoleId } from './types.js';
@@ -92,6 +93,9 @@ export function describeMachine(machine: MachineDef, opts: EstimateOptions = {})
   if (machine.carryover.lid?.modes) features.push('解除モード管理あり');
   if (machine.nav?.at) features.push('押し順ナビの AT 搭載');
   if (machine.rtStates.length > 0) features.push('RT あり');
+  if (hasMultipleBets(machine)) {
+    features.push(`複数規定数（${availableBets(machine).map((b) => `${b}枚`).join('・')}掛けを任意切替）`);
+  }
   const summary = `${features.join('・') || 'シンプルな構成'}。設定は ${settings} 段階。`;
 
   // ---- スペック表 ----
@@ -205,6 +209,13 @@ export function describeMachine(machine: MachineDef, opts: EstimateOptions = {})
     points.push(
       `${entryText} CT「${ctDef.id}」に突入。抽選はそのままリール制御だけが変わり、${ctDef.freeRoles.join('・')} を成立フラグに関係なく目押しで狙える（終了: ${ends.join(' / ')}）。目押し力がそのまま出玉になる`,
     );
+  }
+  if (hasMultipleBets(machine)) {
+    const rates = availableBets(machine).map((bet) => {
+      const est = estimateSpec(machine, 1, { ...opts, bet });
+      return `${bet}枚固定: 適当 ${formatPct(est.naive)} / 完全 ${formatPct(est.perfect)}`;
+    });
+    points.push(`規定数ごとの単体理論機械割（設定1）: ${rates.join('、')}。内部状態は規定数をまたいで共有される`);
   }
   const gap = s1.perfect - s1.naive;
   points.push(

@@ -74,6 +74,7 @@ export interface ComplianceSpanResult {
 export interface ComplianceResult {
   ruleset: RulesetId;
   setting: number;
+  bet?: number;
   spans: ComplianceSpanResult[];
   pass: boolean;
 }
@@ -81,6 +82,7 @@ export interface ComplianceResult {
 export interface ComplianceOptions {
   ruleset?: RulesetId;
   setting?: number;
+  bet?: number | undefined;
   mode?: 'quick' | 'standard';
   seed?: number;
   /** テスト用: 区間ゲーム数 → 試行回数の上書き */
@@ -94,12 +96,14 @@ export interface ComplianceTask {
   games: number;
   seed: number;
   setting: number;
+  bet?: number | undefined;
 }
 
 /** 試行計画。tasks を（順不同で）実行し assembleCompliance に渡すと判定になる */
 export interface CompliancePlan {
   rulesetId: RulesetId;
   setting: number;
+  bet?: number;
   tasks: ComplianceTask[];
 }
 
@@ -119,11 +123,21 @@ export function planCompliance(opts: ComplianceOptions = {}): CompliancePlan {
     for (const strategy of ['naive', 'perfect'] as const) {
       const seedBase = seed + i * 104729 + (strategy === 'perfect' ? 31337 : 0);
       for (let t = 0; t < trials; t++) {
-        tasks.push({ spanIndex: i, strategy, games: rule.games, seed: (seedBase + t * 7919) >>> 0, setting });
+        const task: ComplianceTask = {
+          spanIndex: i,
+          strategy,
+          games: rule.games,
+          seed: (seedBase + t * 7919) >>> 0,
+          setting,
+        };
+        if (opts.bet !== undefined) task.bet = opts.bet;
+        tasks.push(task);
       }
     }
   });
-  return { rulesetId: ruleset.id, setting, tasks };
+  const plan: CompliancePlan = { rulesetId: ruleset.id, setting, tasks };
+  if (opts.bet !== undefined) plan.bet = opts.bet;
+  return plan;
 }
 
 /** 実行済みタスクの出玉率（plan.tasks と同じ並び）から判定を組み立てる */
@@ -157,7 +171,14 @@ export function assembleCompliance(plan: CompliancePlan, rates: readonly number[
     return { games: rule.games, min: rule.min, max: rule.max, naive, perfect, pass: maxOk && minOk };
   });
 
-  return { ruleset: ruleset.id, setting: plan.setting, spans, pass: spans.every((s) => s.pass) };
+  const result: ComplianceResult = {
+    ruleset: ruleset.id,
+    setting: plan.setting,
+    spans,
+    pass: spans.every((s) => s.pass),
+  };
+  if (plan.bet !== undefined) result.bet = plan.bet;
+  return result;
 }
 
 /** タスクを 1 個実行する（Worker 側でも UI 側でも同じ入口を使う） */
@@ -167,6 +188,7 @@ export function runComplianceTask(machine: MachineDef, task: ComplianceTask): nu
     strategy: task.strategy,
     seed: task.seed,
     setting: task.setting,
+    fixedBet: task.bet,
   }).payoutRate;
 }
 
