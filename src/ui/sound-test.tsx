@@ -11,7 +11,7 @@ import type { SfxPlayer } from './sfx-player.js';
  */
 export function SoundTestPanel({ player }: { player: SfxPlayer }) {
   return (
-    <details className="panel">
+    <details className="panel" open>
       <summary>サウンドテスト（OPLL）</summary>
       <div className="panel-body">
         <p className="panel-note">
@@ -23,11 +23,12 @@ export function SoundTestPanel({ player }: { player: SfxPlayer }) {
           {SFX_TRIGGERS.map((item) => (
             <button
               key={item.name}
-              className="form-mini-btn"
+              className="form-mini-btn soundtest-btn"
               onClick={() => player.play(item.name)}
               data-testid={`soundtest-${item.name}`}
             >
-              ♪ {item.label} [int-{item.tier}]
+              <span>♪ {item.label}</span>
+              <span className="tier-pill">int-{item.tier}</span>
             </button>
           ))}
         </div>

@@ -57,28 +57,30 @@ export function GuidePanel({ machine }: { machine: MachineDef }) {
         </ul>
         {auto && (
           <>
-            <table className="spec-table" data-testid="guide-spec">
-              <thead>
-                <tr>
-                  <th>役</th>
-                  <th>払い出し</th>
-                  <th>{hasSettingColumn ? '確率（設定1）' : '確率'}</th>
-                  {hasSettingColumn && <th>確率（最高設定）</th>}
-                  <th>備考</th>
-                </tr>
-              </thead>
-              <tbody>
-                {auto.specRows.map((row) => (
-                  <tr key={row.label}>
-                    <td>{row.label}</td>
-                    <td>{row.payout}</td>
-                    <td>{row.prob}</td>
-                    {hasSettingColumn && <td>{row.probMax ?? '同左'}</td>}
-                    <td>{row.note}</td>
+            <div className="table-scroll">
+              <table className="spec-table" data-testid="guide-spec">
+                <thead>
+                  <tr>
+                    <th>役</th>
+                    <th>払い出し</th>
+                    <th>{hasSettingColumn ? '確率（設定1）' : '確率'}</th>
+                    {hasSettingColumn && <th>確率（最高設定）</th>}
+                    <th>備考</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {auto.specRows.map((row) => (
+                    <tr key={row.label}>
+                      <td>{row.label}</td>
+                      <td>{row.payout}</td>
+                      <td>{row.prob}</td>
+                      {hasSettingColumn && <td>{row.probMax ?? '同左'}</td>}
+                      <td>{row.note}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
             <p className="panel-note">{auto.rateNote}（理論近似値）</p>
           </>
         )}
@@ -114,7 +116,7 @@ export function SpecPanel({ machine }: { machine: MachineDef }) {
   const bonusIds = machine.bonuses.map((b) => b.id);
 
   return (
-    <details className="panel">
+    <details className="panel" open>
       <summary>スペック実測（機械割チェック）</summary>
       <div className="panel-body">
         <div className="panel-controls">
@@ -137,46 +139,48 @@ export function SpecPanel({ machine }: { machine: MachineDef }) {
           </button>
         </div>
         {result && (
-          <table className="spec-table" data-testid="spec-result">
-            <thead>
-              <tr>
-                <th></th>
-                {strategies.map((s) => (
-                  <th key={s}>{STRATEGY_LABEL[s]}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>機械割</td>
-                {strategies.map((s) => (
-                  <td key={s}>{((result[s]?.payoutRate ?? 0) * 100).toFixed(1)}%</td>
-                ))}
-              </tr>
-              {bonusIds.map((id) => (
-                <tr key={id}>
-                  <td>{id}</td>
-                  {strategies.map((s) => (
-                    <td key={s}>{oneIn(result[s]?.games ?? 0, result[s]?.bonusStarts[id] ?? 0)}</td>
-                  ))}
-                </tr>
-              ))}
-              <tr>
-                <td>リプレイ</td>
-                {strategies.map((s) => (
-                  <td key={s}>{oneIn(result[s]?.games ?? 0, result[s]?.replayCount ?? 0)}</td>
-                ))}
-              </tr>
-              {machine.nav && (
+          <div className="table-scroll">
+            <table className="spec-table" data-testid="spec-result">
+              <thead>
                 <tr>
-                  <td>AT 滞在率</td>
+                  <th></th>
                   {strategies.map((s) => (
-                    <td key={s}>{(((result[s]?.atGames ?? 0) / (result[s]?.games ?? 1)) * 100).toFixed(1)}%</td>
+                    <th key={s}>{STRATEGY_LABEL[s]}</th>
                   ))}
                 </tr>
-              )}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>機械割</td>
+                  {strategies.map((s) => (
+                    <td key={s}>{((result[s]?.payoutRate ?? 0) * 100).toFixed(1)}%</td>
+                  ))}
+                </tr>
+                {bonusIds.map((id) => (
+                  <tr key={id}>
+                    <td>{id}</td>
+                    {strategies.map((s) => (
+                      <td key={s}>{oneIn(result[s]?.games ?? 0, result[s]?.bonusStarts[id] ?? 0)}</td>
+                    ))}
+                  </tr>
+                ))}
+                <tr>
+                  <td>リプレイ</td>
+                  {strategies.map((s) => (
+                    <td key={s}>{oneIn(result[s]?.games ?? 0, result[s]?.replayCount ?? 0)}</td>
+                  ))}
+                </tr>
+                {machine.nav && (
+                  <tr>
+                    <td>AT 滞在率</td>
+                    {strategies.map((s) => (
+                      <td key={s}>{(((result[s]?.atGames ?? 0) / (result[s]?.games ?? 1)) * 100).toFixed(1)}%</td>
+                    ))}
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         )}
         {result && result.naive && result.perfect && (
           <p className="panel-note">
@@ -282,28 +286,30 @@ export function CompliancePanel({ machine }: { machine: MachineDef }) {
                     ? `✓ ${RULESETS[result.ruleset].label}に適合（設定${result.setting}）`
                     : `✗ ${RULESETS[result.ruleset].label}に不適合（設定${result.setting}）`}
                 </p>
-                <table className="spec-table">
-                  <thead>
-                    <tr>
-                      <th>区間</th>
-                      <th>基準</th>
-                      <th>適当打ち（最小〜最大）</th>
-                      <th>完全打ち（最小〜最大）</th>
-                      <th></th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {result.spans.map((span) => (
-                      <tr key={span.games}>
-                        <td>{span.games.toLocaleString()}G × {span.naive.trials}回</td>
-                        <td>{range(span.min, span.max)}</td>
-                        <td>{pct(span.naive.min)} 〜 {pct(span.naive.max)}</td>
-                        <td>{pct(span.perfect.min)} 〜 {pct(span.perfect.max)}</td>
-                        <td className={span.pass ? 'ok' : 'ng'}>{span.pass ? '✓' : '✗'}</td>
+                <div className="table-scroll">
+                  <table className="spec-table">
+                    <thead>
+                      <tr>
+                        <th>区間</th>
+                        <th>基準</th>
+                        <th>適当打ち（最小〜最大）</th>
+                        <th>完全打ち（最小〜最大）</th>
+                        <th></th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {result.spans.map((span) => (
+                        <tr key={span.games}>
+                          <td>{span.games.toLocaleString()}G × {span.naive.trials}回</td>
+                          <td>{range(span.min, span.max)}</td>
+                          <td>{pct(span.naive.min)} 〜 {pct(span.naive.max)}</td>
+                          <td>{pct(span.perfect.min)} 〜 {pct(span.perfect.max)}</td>
+                          <td className={span.pass ? 'ok' : 'ng'}>{span.pass ? '✓' : '✗'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             ))}
           </div>
@@ -340,42 +346,46 @@ export function LayoutPanel({ machine }: { machine: MachineDef }) {
               {report.ok ? '✓ 配列は全制約を満たしています' : '✗ 配列に問題があります'}
               （{report.casesChecked.toLocaleString()} ケース検証）
             </p>
-            <table className="spec-table">
-              <tbody>
-                <tr>
-                  <td>蹴飛ばし違反（非成立役の入賞）</td>
-                  <td className={report.kickViolations === 0 ? 'ok' : 'ng'}>{report.kickViolations}</td>
-                </tr>
-                <tr>
-                  <td>リプレイ取りこぼし</td>
-                  <td className={report.replayMisses === 0 ? 'ok' : 'ng'}>{report.replayMisses}</td>
-                </tr>
-              </tbody>
-            </table>
-            <table className="spec-table">
-              <thead>
-                <tr>
-                  <th>役</th>
-                  <th>宣言</th>
-                  <th>実測引き込み率</th>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody>
-                {report.roleChecks.map((check) => (
-                  <tr key={check.id}>
-                    <td>{check.id}</td>
-                    <td>
-                      {check.declared === 'guaranteed'
-                        ? 'PB=1'
-                        : `目標 ${(check.declared.missable.targetRate * 100).toFixed(0)}%`}
-                    </td>
-                    <td>{(check.measured * 100).toFixed(1)}%</td>
-                    <td className={check.ok ? 'ok' : 'ng'}>{check.ok ? '✓' : '✗'}</td>
+            <div className="table-scroll">
+              <table className="spec-table">
+                <tbody>
+                  <tr>
+                    <td>蹴飛ばし違反（非成立役の入賞）</td>
+                    <td className={report.kickViolations === 0 ? 'ok' : 'ng'}>{report.kickViolations}</td>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                  <tr>
+                    <td>リプレイ取りこぼし</td>
+                    <td className={report.replayMisses === 0 ? 'ok' : 'ng'}>{report.replayMisses}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div className="table-scroll">
+              <table className="spec-table">
+                <thead>
+                  <tr>
+                    <th>役</th>
+                    <th>宣言</th>
+                    <th>実測引き込み率</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {report.roleChecks.map((check) => (
+                    <tr key={check.id}>
+                      <td>{check.id}</td>
+                      <td>
+                        {check.declared === 'guaranteed'
+                          ? 'PB=1'
+                          : `目標 ${(check.declared.missable.targetRate * 100).toFixed(0)}%`}
+                      </td>
+                      <td>{(check.measured * 100).toFixed(1)}%</td>
+                      <td className={check.ok ? 'ok' : 'ng'}>{check.ok ? '✓' : '✗'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </div>

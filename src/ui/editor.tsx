@@ -247,7 +247,7 @@ export function EditorPanel({
   };
 
   return (
-    <details className="panel">
+    <details className="panel" open>
       <summary>機種エディタ（この台を改造する / 新しい台を作る）</summary>
       <div className="panel-body">
         <p className="panel-note">
@@ -255,7 +255,7 @@ export function EditorPanel({
           （名前を変えて保存すると新しい機種・ブラウザに保存・★印）。
           保存時に検証（構造 → 配列総当たり → 実測 → 適合試験）が走り、エラーがあると保存できません。
         </p>
-        <div className="panel-controls">
+        <div className="panel-controls tier-tabs">
           {(Object.keys(TIER_LABEL) as EditorTier[]).map((t) => (
             <button key={t} className={tier === t ? 'tab-active' : 'tab'} onClick={() => switchTier(t)} data-testid={`tab-${t}`}>
               {TIER_LABEL[t]}
