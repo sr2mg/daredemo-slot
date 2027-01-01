@@ -66,6 +66,7 @@ export const parrondoMachine: MachineDef = {
   betModes: [
     {
       bet: 1,
+      lines: [[1, 1, 1]],
       payoutOverrides: { bell: 1, cherry: 1, melon: 1 },
       lottery: {
         // 通常時合計 33054 / RT時合計 64054 (<= 65536)

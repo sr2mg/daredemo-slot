@@ -1,14 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { availableBets, hasMultipleBets } from '../src/core/bet-modes.js';
+import { availableBets, hasMultipleBets, linesFor } from '../src/core/bet-modes.js';
 import { checkCompliance } from '../src/core/compliance.js';
 import { describeMachine } from '../src/core/describe.js';
 import { initialState, playGame } from '../src/core/game.js';
 import type { Strategy } from '../src/core/game.js';
+import { winningLines, winsAt } from '../src/core/judge.js';
+import { Xoshiro128 } from '../src/core/rng.js';
 import type { Rng, RngState } from '../src/core/rng.js';
 import { playPerfect, simulate } from '../src/core/sim.js';
 import type { EngineState, MachineDef } from '../src/core/types.js';
 import { checkLayout, validateMachine } from '../src/core/validate.js';
 import { parrondoMachine } from '../src/machines/parrondo.js';
+import { cross5 } from '../src/machines/sample-a.js';
 import { decodeMachine, encodeMachine } from '../src/ui/share.js';
 
 class SeqRng implements Rng {
@@ -33,6 +36,23 @@ class SeqRng implements Rng {
 
 const perfect: Strategy = (session) => playPerfect(session);
 const FAST = { 400: 5, 6000: 2, 17500: 2 };
+
+function findDiagonalOnlyBellStops(machine: MachineDef): number[] {
+  const n = machine.frames;
+  for (let a = 0; a < n; a++) {
+    for (let b = 0; b < n; b++) {
+      for (let c = 0; c < n; c++) {
+        const stops = [a, b, c];
+        const lines3 = winningLines(machine, stops, 3);
+        const wins3 = winsAt(machine, stops, 3);
+        if (wins3.includes('bell') && lines3.length > 0 && lines3.every((i) => i === 3 || i === 4)) {
+          return stops;
+        }
+      }
+    }
+  }
+  throw new Error('diagonal-only bell stop not found');
+}
 
 describe('パロンド機（クロス規定数）の基本挙動', () => {
   it('規定数一覧と判定ヘルパーが機能する', () => {
@@ -94,6 +114,69 @@ describe('パロンド機（クロス規定数）の基本挙動', () => {
     expect(g2.state.lastBet).toBe(1);
   });
 
+  it('linesFor は規定数ごとの有効ラインを返す（省略時は 1枚=中段 / 2枚=水平3 / 3枚=全ライン）', () => {
+    expect(linesFor(parrondoMachine, 1)).toEqual([[1, 1, 1]]);
+    expect(linesFor(parrondoMachine, 3)).toEqual(cross5);
+
+    const withoutExplicitLines: MachineDef = {
+      ...parrondoMachine,
+      betModes: parrondoMachine.betModes!.map(({ lines: _lines, ...rest }) => rest),
+    };
+    expect(linesFor(withoutExplicitLines, 1)).toEqual([[1, 1, 1]]);
+    expect(linesFor(withoutExplicitLines, 2)).toEqual([
+      [0, 0, 0],
+      [1, 1, 1],
+      [2, 2, 2],
+    ]);
+    expect(linesFor(withoutExplicitLines, 3)).toEqual(cross5);
+  });
+
+  it('1枚掛け時は斜め・上下段で入賞せず、中段1ラインのみで入賞する', () => {
+    const diagStops = findDiagonalOnlyBellStops(parrondoMachine);
+    expect(winsAt(parrondoMachine, diagStops, 3)).toContain('bell');
+    expect(winsAt(parrondoMachine, diagStops, 1)).not.toContain('bell');
+    expect(winningLines(parrondoMachine, diagStops, 1)).toEqual([]);
+
+    const rng = new Xoshiro128(123);
+    const playRng = new Xoshiro128(456);
+    let state = initialState(parrondoMachine, 1);
+    let wins = 0;
+    for (let i = 0; i < 300; i++) {
+      const res = playGame(
+        parrondoMachine,
+        state,
+        (session) => {
+          for (const reel of [0, 1, 2]) session.stopReel(reel, playRng.nextInt(parrondoMachine.frames));
+        },
+        rng,
+        undefined,
+        1,
+      );
+      state = res.state;
+      if (res.event.wins.length > 0) {
+        wins++;
+        expect(winningLines(parrondoMachine, res.event.stops, 1)).toEqual([0]);
+      } else {
+        expect(winningLines(parrondoMachine, res.event.stops, 1)).toEqual([]);
+      }
+    }
+    expect(wins).toBeGreaterThan(0);
+  });
+
+  it('ボーナス消化中は chosenBet=1 を渡しても既定規定数(3枚)に固定される', () => {
+    const bonusState: EngineState = {
+      ...initialState(parrondoMachine, 1),
+      base: { type: 'bonus', run: { bonusId: 'bb_red', gamesPlayed: 0, totalPayout: 0, wins: 0 } },
+      lastBet: 1,
+    };
+    const res = playGame(parrondoMachine, bonusState, perfect, new SeqRng([0]), undefined, 1);
+    expect(res.event.bet).toBe(3);
+    expect(res.event.betMode).toBe(3);
+    expect(res.event.wins).toContain('bell');
+    expect(res.event.payout).toBe(15);
+    expect(res.state.lastBet).toBe(3);
+  });
+
   it('describeMachine に複数規定数の案内と単体理論割が入る', () => {
     const guide = describeMachine(parrondoMachine);
     expect(guide.summary).toContain('複数規定数');
@@ -110,6 +193,15 @@ describe('バリデーションと共有エンコード', () => {
     expect(layout.ok).toBe(true);
     expect(layout.kickViolations).toBe(0);
     expect(layout.replayMisses).toBe(0);
+
+    const layout1 = checkLayout(parrondoMachine, 1);
+    expect(layout1.ok).toBe(true);
+    expect(layout1.kickViolations).toBe(0);
+    expect(layout1.replayMisses).toBe(0);
+    expect(layout1.roleChecks.find((c) => c.id === 'replay')?.measured).toBe(1);
+    expect(layout1.roleChecks.find((c) => c.id === 'bell')?.measured).toBe(1);
+    expect(layout1.roleChecks.find((c) => c.id === 'rt_in')?.measured).toBe(1);
+    expect(layout1.roleChecks.find((c) => c.id === 'cherry')?.measured).toBe(0.25);
   });
 
   it('不正な betModes を validateMachine がエラー検出する', () => {
@@ -155,6 +247,25 @@ describe('バリデーションと共有エンコード', () => {
       ],
     };
     expect(validateMachine(overRt).errors.some((e) => e.includes('RT') && e.includes('65536'))).toBe(true);
+
+    // betModes[].lines 不正（空配列 / 長さ不一致 / 行番号範囲外）
+    const emptyLines: MachineDef = {
+      ...parrondoMachine,
+      betModes: [{ ...parrondoMachine.betModes![0]!, lines: [] }, parrondoMachine.betModes![1]!],
+    };
+    expect(validateMachine(emptyLines).errors.some((e) => e.includes('lines'))).toBe(true);
+
+    const badLenLines: MachineDef = {
+      ...parrondoMachine,
+      betModes: [{ ...parrondoMachine.betModes![0]!, lines: [[1, 1]] }, parrondoMachine.betModes![1]!],
+    };
+    expect(validateMachine(badLenLines).errors.some((e) => e.includes('長さがリール数と一致しません'))).toBe(true);
+
+    const badRowLines: MachineDef = {
+      ...parrondoMachine,
+      betModes: [{ ...parrondoMachine.betModes![0]!, lines: [[1, 3, 1]] }, parrondoMachine.betModes![1]!],
+    };
+    expect(validateMachine(badRowLines).errors.some((e) => e.includes('行番号が範囲外'))).toBe(true);
   });
 
   it('共有エンコード → デコードで往復一致する', async () => {

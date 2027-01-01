@@ -33,6 +33,7 @@ export class ControlContext {
   private readonly nReels: number;
   private readonly base: number; // frames + 1（未停止 = -1 を 0 に写像）
   private readonly stateCount: number;
+  private readonly bet: number | undefined;
   private readonly rolesById: ReadonlyMap<RoleId, RoleDef>;
   /** 成立役の図柄組み合わせキー集合（蹴飛ばし判定はこの単位で行う） */
   private readonly activePatterns: ReadonlySet<string>;
@@ -44,6 +45,7 @@ export class ControlContext {
   constructor(machine: MachineDef, active: FlagSet, bet?: number) {
     this.machine = machine;
     this.active = active;
+    this.bet = bet;
     this.nReels = machine.strips.length;
     this.base = machine.frames + 1;
     this.stateCount = this.base ** this.nReels;
@@ -124,7 +126,7 @@ export class ControlContext {
    * winsAt に複数載っても、成立役と同じ組み合わせなら合法（docs/design/03）。
    */
   private okFinal(stops: readonly number[]): boolean {
-    const wins = winsAt(this.machine, stops);
+    const wins = winsAt(this.machine, stops, this.bet);
     for (const win of wins) {
       if (!this.activePatterns.has(patternKey(this.rolesById.get(win)!))) return false;
     }
@@ -165,7 +167,7 @@ export class ControlContext {
 
     let result: boolean;
     if (!stops.includes(-1)) {
-      result = this.okFinal(stops) && winsAt(this.machine, stops).includes(target);
+      result = this.okFinal(stops) && winsAt(this.machine, stops, this.bet).includes(target);
     } else {
       result = this.forAllPushesExistsSlip(stops, (child) => this.guaranteedWin(target, child));
     }
@@ -185,7 +187,7 @@ export class ControlContext {
 
     let result = false;
     if (!stops.includes(-1)) {
-      result = this.okFinal(stops) && winsAt(this.machine, stops).includes(target);
+      result = this.okFinal(stops) && winsAt(this.machine, stops, this.bet).includes(target);
     } else {
       outer: for (let reel = 0; reel < this.nReels; reel++) {
         if (stops[reel] !== -1) continue;

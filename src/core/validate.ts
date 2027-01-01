@@ -1,3 +1,4 @@
+import { availableBets, lotteryFor } from './bet-modes.js';
 import { ControlContext } from './control.js';
 import { patternKey, winsAt } from './judge.js';
 import type { MachineDef, PullIn, RoleId, StopEvent, SymbolId } from './types.js';
@@ -22,6 +23,8 @@ export interface RoleCheck {
 /** 違反の具体例（どのフラグ状態のどの停止位置で何が壊れたか） */
 export interface LayoutViolation {
   kind: 'kick' | 'replayMiss';
+  /** 検査時の規定数（複数規定数機種のみ） */
+  bet?: number;
   /** 検査時の成立フラグ（空 = ハズレ） */
   flags: readonly RoleId[];
   /** 各リールの停止位置（基準段 = 画面の下段のコマ番号） */
@@ -101,80 +104,95 @@ export function checkSpacing(machine: MachineDef): SpacingCheck[] {
 /** missable の実測が目標から外れてよい許容誤差（表示上の警告閾値） */
 const MISSABLE_TOLERANCE = 0.15;
 
-export function checkLayout(machine: MachineDef): LayoutReport {
+export function checkLayout(machine: MachineDef, bet?: number): LayoutReport {
   if (machine.strips.length !== 3) throw new Error('checkLayout supports 3-reel machines only');
   const frames = machine.frames;
   const replayIds = new Set(machine.roles.filter((r) => r.kind === 'replay').map((r) => r.id));
-
-  // 検査するフラグ状態: ハズレ + 各役単独 + 抽選テーブル上の複合エントリ
-  const flagSets = new Map<string, readonly RoleId[]>();
-  flagSets.set('', []);
-  for (const role of machine.roles) flagSets.set(role.id, [role.id]);
-  for (const entry of machine.lottery.base) {
-    flagSets.set([...entry.roles].sort().join(','), entry.roles);
-  }
-  for (const overrides of Object.values(machine.lottery.settingOverrides ?? {})) {
-    for (const entry of overrides) {
-      flagSets.set([...entry.roles].sort().join(','), entry.roles);
-    }
-  }
-  for (const mode of machine.betModes ?? []) {
-    for (const entry of mode.lottery.base) {
-      flagSets.set([...entry.roles].sort().join(','), entry.roles);
-    }
-    for (const overrides of Object.values(mode.lottery.settingOverrides ?? {})) {
-      for (const entry of overrides) {
-        flagSets.set([...entry.roles].sort().join(','), entry.roles);
-      }
-    }
-  }
+  const bets = bet !== undefined ? [bet] : availableBets(machine);
+  const reportBet = bet ?? machine.bet;
+  const primaryBet = bets.includes(reportBet) ? reportBet : bets[0]!;
 
   let kickViolations = 0;
   let replayMisses = 0;
   let casesChecked = 0;
-  const singleWinCount = new Map<RoleId, number>();
+  const singleWinCountByBet = new Map<number, Map<RoleId, number>>();
   const violationExamples: LayoutViolation[] = [];
   const kickByRole: Record<RoleId, number> = {};
   const MAX_EXAMPLES = 8;
 
   const rolesById = new Map(machine.roles.map((r) => [r.id, r]));
 
-  for (const active of flagSets.values()) {
-    const activeSet = new Set(active);
-    // 蹴飛ばし判定は図柄組み合わせ単位（同一 pattern の別フラグは合法。docs/design/03）
-    const activePatterns = new Set(active.map((id) => patternKey(rolesById.get(id)!)));
-    const ctx = new ControlContext(machine, activeSet);
-    const single = active.length === 1 ? active[0]! : null;
-    const hasReplay = active.some((id) => replayIds.has(id));
+  for (const b of bets) {
+    // 検査するフラグ状態: ハズレ + 各役単独 + 規定数ごとの抽選テーブル + 役物中テーブル上の複合エントリ
+    const flagSets = new Map<string, readonly RoleId[]>();
+    flagSets.set('', []);
+    for (const role of machine.roles) flagSets.set(role.id, [role.id]);
+    const lottery = lotteryFor(machine, b);
+    for (const entry of lottery.base) {
+      flagSets.set([...entry.roles].sort().join(','), entry.roles);
+    }
+    for (const overrides of Object.values(lottery.settingOverrides ?? {})) {
+      for (const entry of overrides) {
+        flagSets.set([...entry.roles].sort().join(','), entry.roles);
+      }
+    }
+    for (const table of Object.values(machine.tables ?? {})) {
+      for (const entry of table) {
+        flagSets.set([...entry.roles].sort().join(','), entry.roles);
+      }
+    }
 
-    for (let p0 = 0; p0 < frames; p0++) {
-      for (let p1 = 0; p1 < frames; p1++) {
-        for (let p2 = 0; p2 < frames; p2++) {
-          const history: StopEvent[] = [];
-          for (const [reel, push] of [[0, p0], [1, p1], [2, p2]] as const) {
-            const slip = ctx.resolveStop(history, reel, push);
-            history.push({ reel, pushPosition: push, stopPosition: (push + slip) % frames });
-          }
-          const stops = [history[0]!.stopPosition, history[1]!.stopPosition, history[2]!.stopPosition];
-          const wins = winsAt(machine, stops);
-          casesChecked++;
-          for (const win of wins) {
-            if (!activePatterns.has(patternKey(rolesById.get(win)!))) {
-              kickViolations++;
-              kickByRole[win] = (kickByRole[win] ?? 0) + 1;
-              if (violationExamples.length < MAX_EXAMPLES) {
-                violationExamples.push({ kind: 'kick', flags: active, stops, wonRole: win });
+    const singleWinCount = new Map<RoleId, number>();
+    singleWinCountByBet.set(b, singleWinCount);
+
+    for (const active of flagSets.values()) {
+      const activeSet = new Set(active);
+      // 蹴飛ばし判定は図柄組み合わせ単位（同一 pattern の別フラグは合法。docs/design/03）
+      const activePatterns = new Set(active.map((id) => patternKey(rolesById.get(id)!)));
+      const ctx = new ControlContext(machine, activeSet, b);
+      const single = active.length === 1 ? active[0]! : null;
+      const hasReplay = active.some((id) => replayIds.has(id));
+
+      for (let p0 = 0; p0 < frames; p0++) {
+        for (let p1 = 0; p1 < frames; p1++) {
+          for (let p2 = 0; p2 < frames; p2++) {
+            const history: StopEvent[] = [];
+            for (const [reel, push] of [[0, p0], [1, p1], [2, p2]] as const) {
+              const slip = ctx.resolveStop(history, reel, push);
+              history.push({ reel, pushPosition: push, stopPosition: (push + slip) % frames });
+            }
+            const stops = [history[0]!.stopPosition, history[1]!.stopPosition, history[2]!.stopPosition];
+            const wins = winsAt(machine, stops, b);
+            casesChecked++;
+            for (const win of wins) {
+              if (!activePatterns.has(patternKey(rolesById.get(win)!))) {
+                kickViolations++;
+                kickByRole[win] = (kickByRole[win] ?? 0) + 1;
+                if (violationExamples.length < MAX_EXAMPLES) {
+                  violationExamples.push({
+                    kind: 'kick',
+                    flags: active,
+                    stops,
+                    wonRole: win,
+                    ...(bets.length > 1 ? { bet: b } : {}),
+                  });
+                }
               }
             }
-          }
-          if (hasReplay && !wins.some((w) => replayIds.has(w))) {
-            replayMisses++;
-            if (violationExamples.length < MAX_EXAMPLES) {
-              violationExamples.push({ kind: 'replayMiss', flags: active, stops });
+            if (hasReplay && !wins.some((w) => replayIds.has(w))) {
+              replayMisses++;
+              if (violationExamples.length < MAX_EXAMPLES) {
+                violationExamples.push({
+                  kind: 'replayMiss',
+                  flags: active,
+                  stops,
+                  ...(bets.length > 1 ? { bet: b } : {}),
+                });
+              }
             }
-          }
-          if (single !== null && wins.includes(single)) {
-            singleWinCount.set(single, (singleWinCount.get(single) ?? 0) + 1);
+            if (single !== null && wins.includes(single)) {
+              singleWinCount.set(single, (singleWinCount.get(single) ?? 0) + 1);
+            }
           }
         }
       }
@@ -183,7 +201,10 @@ export function checkLayout(machine: MachineDef): LayoutReport {
 
   const totalPerSet = frames ** 3;
   const roleChecks: RoleCheck[] = machine.roles.map((role) => {
-    const measured = (singleWinCount.get(role.id) ?? 0) / totalPerSet;
+    const measured =
+      role.pullIn === 'guaranteed'
+        ? Math.min(...bets.map((b) => (singleWinCountByBet.get(b)?.get(role.id) ?? 0) / totalPerSet))
+        : (singleWinCountByBet.get(primaryBet)?.get(role.id) ?? 0) / totalPerSet;
     const ok =
       role.pullIn === 'guaranteed'
         ? measured === 1
@@ -371,6 +392,20 @@ export function validateMachine(def: MachineDef): { errors: string[]; warnings: 
           err(`betModes に重複する規定数があります: ${mode.bet}枚`);
         } else {
           seenBets.add(mode.bet);
+        }
+        if (mode.lines !== undefined) {
+          if (!Array.isArray(mode.lines) || mode.lines.length === 0) {
+            err(`betModes[${mode.bet}枚].lines は 1 本以上の有効ラインが必要です`);
+          } else {
+            for (const [li, line] of (mode.lines as readonly (readonly number[])[]).entries()) {
+              if (line.length !== (def.strips?.length ?? 3)) {
+                err(`betModes[${mode.bet}枚].lines[${li}] の長さがリール数と一致しません`);
+              }
+              if (line.some((row) => !Number.isInteger(row) || row < 0 || row > 2)) {
+                err(`betModes[${mode.bet}枚].lines[${li}] の行番号が範囲外です（0=下段, 1=中段, 2=上段）`);
+              }
+            }
+          }
         }
         checkLotteryWithOverrides(`betModes[${mode.bet}枚].lottery`, mode.lottery ?? { base: [] });
         for (const [roleId, payout] of Object.entries(mode.payoutOverrides ?? {})) {

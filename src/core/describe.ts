@@ -1,4 +1,4 @@
-import { availableBets, hasMultipleBets } from './bet-modes.js';
+import { availableBets, hasMultipleBets, payoutFor } from './bet-modes.js';
 import { estimateSpec, formatOneIn, formatPct } from './spec.js';
 import type { EstimateOptions } from './spec.js';
 import type { LidRelease, MachineDef, RoleDef, RoleId } from './types.js';
@@ -112,7 +112,7 @@ export function describeMachine(machine: MachineDef, opts: EstimateOptions = {})
     const pMax = sMax ? probOf(sMax, ids) : null;
     specRows.push({
       label: view.label,
-      payout: role.kind === 'replay' ? '再遊技' : `${role.payout}枚`,
+      payout: role.kind === 'replay' ? '再遊技' : `${payoutFor(machine, role, opts.bet)}枚`,
       prob: formatOneIn(p1),
       probMax: pMax !== null && Math.abs(pMax - p1) > 1e-9 ? formatOneIn(pMax) : null,
       note: view.navGroup ? '正解の第 1 停止でのみ満額' : pullInText(role),

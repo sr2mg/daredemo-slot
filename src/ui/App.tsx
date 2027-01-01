@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
-import { availableBets, hasMultipleBets, lotteryFor } from '../core/bet-modes.js';
+import { availableBets, hasMultipleBets, lotteryFor, payoutFor } from '../core/bet-modes.js';
 import { GameSession, initialState } from '../core/game.js';
 import { playPerfect } from '../core/sim.js';
 import { NavLayer } from '../core/nav.js';
@@ -82,20 +82,28 @@ const SYMBOL_VIEW: Record<string, { text: string; className: string }> = {
   blank: { text: '謎EXE', className: 'sym-blank' },
 };
 
-const ROLE_LABEL: Record<string, string> = {
+const ROLE_NAME: Record<string, string> = {
   replay: 'リプレイ',
-  bell: 'ベル 8枚',
-  bell_L: 'ベル 8枚',
-  bell_C: 'ベル 8枚',
-  bell_R: 'ベル 8枚',
-  bell_weak: 'こぼしベル 1枚',
-  cherry: 'チェリー 2枚',
-  melon: 'スイカ 15枚',
-  rt_in: 'RT突入役 1枚',
+  bell: 'ベル',
+  bell_L: 'ベル',
+  bell_C: 'ベル',
+  bell_R: 'ベル',
+  bell_weak: 'こぼしベル',
+  cherry: 'チェリー',
+  melon: 'スイカ',
+  rt_in: 'RT突入役',
   bb_red: 'BIG BONUS',
   rb: 'REGULAR BONUS',
-  sb_kin: 'シングル 15枚',
+  sb_kin: 'シングル',
 };
+
+function roleLabel(machine: MachineDef, id: string, bet?: number): string {
+  const name = ROLE_NAME[id] ?? id;
+  const role = machine.roles.find((r) => r.id === id);
+  if (!role || role.kind === 'replay') return name;
+  const payout = payoutFor(machine, role, bet);
+  return payout > 0 ? `${name} ${payout}枚` : name;
+}
 
 /** 強制フラグ選択の特殊値（教材モード用） */
 const FORCE_PURE_MISS = 'PURE_MISS';
@@ -714,17 +722,25 @@ export function App() {
     if (phaseRef.current !== 'ready' || betDoneRef.current) return;
     if (engineRef.current.pendingRebet) return; // 再遊技は自動ベット
     playSfx('bet');
+    const currentBet =
+      engineRef.current.base.type === 'bonus' ? machineRef.current.bet : selectedBetRef.current;
     const animId: ControlId =
-      selectedBetRef.current === 1 && hasMultipleBets(machineRef.current) ? 'oneBet' : 'bet';
+      currentBet === 1 && hasMultipleBets(machineRef.current) ? 'oneBet' : 'bet';
     cabinetViewRef.current?.press(animId);
     betDoneRef.current = true;
     setBetDone(true);
   }, [playSfx]);
 
-  /** 規定数（1〜3枚掛け）切替。複数規定数機種で再遊技待ちでない待機中のみ有効 */
+  /** 規定数（1〜3枚掛け）切替。複数規定数機種で再遊技待ち・ボーナス中でない待機中のみ有効 */
   const selectBetMode = useCallback(
     (bet: number) => {
-      if (phaseRef.current !== 'ready' || engineRef.current.pendingRebet) return;
+      if (
+        phaseRef.current !== 'ready' ||
+        engineRef.current.pendingRebet ||
+        engineRef.current.base.type === 'bonus'
+      ) {
+        return;
+      }
       if (!availableBets(machineRef.current).includes(bet)) return;
       if (selectedBetRef.current === bet && betDoneRef.current) return;
       selectedBetRef.current = bet;
@@ -737,11 +753,14 @@ export function App() {
     [playSfx],
   );
 
-  /** 3D 筐体の MAX BET ボタン。複数規定数機種では最大規定数への切替＋BET を兼ねる */
+  /** 3D 筐体の MAX BET ボタン。複数規定数機種では最大規定数への切替＋BET を兼ねる（ボーナス中は既定規定数の BET） */
   const pressMaxBet = useCallback(() => {
     const choices = availableBets(machineRef.current);
-    if (choices.length > 1) selectBetMode(Math.max(...choices));
-    else pressBet();
+    if (choices.length > 1 && engineRef.current.base.type !== 'bonus') {
+      selectBetMode(Math.max(...choices));
+    } else {
+      pressBet();
+    }
   }, [pressBet, selectBetMode]);
 
   /** 3D 筐体の 1 BET ボタン */
@@ -837,7 +856,7 @@ export function App() {
       stopPayout(true); // 即入賞の 2 ゲーム目など、前の刻みが残っていれば先に入れる
       setEngine(state);
       setLastEvent(event);
-      setLitRowsByReel(litRows(machineRef.current, event.stops)); // 入賞ラインの段だけ点灯
+      setLitRowsByReel(litRows(machineRef.current, event.stops, event.betMode)); // 入賞ラインの段だけ点灯
       setPhase('ready');
       setNavDisplay(null);
       const navNotes = navRef.current?.onEvent(event) ?? [];
@@ -855,7 +874,9 @@ export function App() {
       const subFx = subRef.current!.onSettle(event, state, navInfo);
       setSubView(subFx.view);
       const parts: string[] = [...navNotes];
-      if (event.wins.length > 0) parts.push(event.wins.map((w) => ROLE_LABEL[w] ?? w).join(' / '));
+      if (event.wins.length > 0) {
+        parts.push(event.wins.map((w) => roleLabel(machineRef.current, w, event.betMode)).join(' / '));
+      }
       if (event.lidReleased) parts.push('🔓 放出開始！');
       if (event.ctEntered) parts.push('⚡ CT 突入！目押しで取り切れ！');
       if (event.ctExited) parts.push('CT 終了');
@@ -871,7 +892,7 @@ export function App() {
             ? {
                 id: event.bonusStarted,
                 kind: startedKind,
-                label: ROLE_LABEL[event.bonusStarted] ?? event.bonusStarted,
+                label: roleLabel(machineRef.current, event.bonusStarted, event.betMode),
               }
             : null,
         bonusEnded: event.bonusEnded && endedKind ? { id: event.bonusEnded, kind: endedKind } : null,
@@ -880,7 +901,7 @@ export function App() {
       playStatsRef.current = nextStats;
       setPlayStats(nextStats);
       if (event.bonusStarted && startedKind !== 'sb') {
-        parts.push(`▶ ${ROLE_LABEL[event.bonusStarted] ?? event.bonusStarted} 開始！`);
+        parts.push(`▶ ${roleLabel(machineRef.current, event.bonusStarted, event.betMode)} 開始！`);
         setFlashKey((k) => k + 1); // ボーナス確定フラッシュ
       }
 
@@ -896,7 +917,7 @@ export function App() {
         // 払い出し音は状態と額で分ける。賭け枚数以下の払い出しは「勝ちに偽装された負け」なので
         // 祝福音ではなく受領の確認音だけにする（負けを勝ちに見せない）
         const inBonus = state.base.type === 'bonus' || state.ct !== null || (navRef.current?.atActive ?? false);
-        coinSfx = inBonus ? 'payoutBonus' : event.payout < session.betMode ? 'payoutLow' : 'payout';
+        coinSfx = inBonus ? 'payoutBonus' : event.payout <= session.betMode ? 'payoutLow' : 'payout';
         batch.push(coinSfx);
       }
       // クレジットは 1 枚ずつ刻む。ファンファーレが払い出し音を消すとき（planSfxBatch）は数字だけ進む
@@ -1050,7 +1071,7 @@ export function App() {
       if (result.event.bonusStarted === bonusId) {
         pushLog('⚡ 即入賞（教材モード・目押し省略）', 'debug');
       } else {
-        pushLog(`⚠ 即入賞できず（${ROLE_LABEL[bonusId] ?? bonusId} を揃えられる状態ではないかも）`, 'debug');
+        pushLog(`⚠ 即入賞できず（${roleLabel(machineRef.current, bonusId)} を揃えられる状態ではないかも）`, 'debug');
       }
     },
     [settleSession, pushLog],
@@ -1205,7 +1226,9 @@ export function App() {
   const multiBet = betChoices.length > 1;
   const maxBet = Math.max(...betChoices);
   const supportsOneBet = multiBet && betChoices.includes(1);
-  const activeBet = engine.pendingRebet ? (engine.lastBet ?? machine.bet) : selectedBet;
+  const inBonus = engine.base.type === 'bonus';
+  const betLocked = engine.pendingRebet || inBonus;
+  const activeBet = engine.pendingRebet ? (engine.lastBet ?? machine.bet) : inBonus ? machine.bet : selectedBet;
   const cabinetLamps = statusLamps({ phase, betDone, pendingRebet: engine.pendingRebet, bet: activeBet });
 
   // 筐体ビューへ表示内容を渡す（毎レンダリング。ビュー側は次の 1 フレームにまとめて描く）
@@ -1231,8 +1254,8 @@ export function App() {
       win: winShown,
       lamps: cabinetLamps,
       notice: lampOn ? (lampRainbow ? 'rainbow' : 'on') : 'off',
-      betLit: phase === 'ready' && !engine.pendingRebet && (!betDone || (multiBet && selectedBet !== maxBet)),
-      oneBetLit: supportsOneBet && phase === 'ready' && !engine.pendingRebet && (!betDone || selectedBet !== 1),
+      betLit: phase === 'ready' && !engine.pendingRebet && (!betDone || (multiBet && !inBonus && selectedBet !== maxBet)),
+      oneBetLit: supportsOneBet && phase === 'ready' && !betLocked && (!betDone || selectedBet !== 1),
       leverLit: cabinetLamps.start,
       stopLit: reels.map((reel) => phase === 'spinning' && armed && !reel.stopped),
       flash: flashOn,
@@ -1251,7 +1274,7 @@ export function App() {
   if (engine.base.type === 'bonus') {
     const run = engine.base.run;
     statusChips.push({
-      text: `${ROLE_LABEL[run.bonusId] ?? run.bonusId} 消化中 ${run.gamesPlayed}G / 獲得 ${run.totalPayout}枚`,
+      text: `${roleLabel(machine, run.bonusId)} 消化中 ${run.gamesPlayed}G / 獲得 ${run.totalPayout}枚`,
       tone: 'bonus',
     });
   }
@@ -1579,11 +1602,11 @@ export function App() {
                     className="bet-btn"
                     ref={anchorRef('bet')}
                     {...bindInstantControl('bet', pressMaxBet, 10)}
-                    disabled={phase !== 'ready' || engine.pendingRebet || (betDone && (!multiBet || selectedBet === maxBet))}
+                    disabled={phase !== 'ready' || engine.pendingRebet || (betDone && (!multiBet || inBonus || selectedBet === maxBet))}
                     data-testid="bet"
                     title={engine.pendingRebet ? '再遊技（自動ベット）' : multiBet ? `${maxBet}枚掛け (MAX BET)` : 'MAX BET'}
                   >
-                    {betDone && (!multiBet || selectedBet === maxBet)
+                    {betDone && (!multiBet || inBonus || selectedBet === maxBet)
                       ? 'BET済'
                       : engine.pendingRebet
                         ? '再遊技'
@@ -1595,7 +1618,7 @@ export function App() {
                     className="one-bet-btn"
                     ref={anchorRef('oneBet')}
                     {...bindInstantControl('oneBet', pressOneBet, 10)}
-                    disabled={!supportsOneBet || phase !== 'ready' || engine.pendingRebet || (betDone && selectedBet === 1)}
+                    disabled={!supportsOneBet || phase !== 'ready' || betLocked || (betDone && selectedBet === 1)}
                     hidden={glUnavailable && !supportsOneBet}
                     data-testid="one-bet"
                     aria-label="1 BET"
@@ -1648,7 +1671,9 @@ export function App() {
 
             {lastEvent && lastEvent.wins.length > 0 && (
               <div className="stage-hud-win">
-                <div className="win-banner">{lastEvent.wins.map((w) => ROLE_LABEL[w] ?? w).join(' / ')}</div>
+                <div className="win-banner">
+                  {lastEvent.wins.map((w) => roleLabel(machine, w, lastEvent.betMode)).join(' / ')}
+                </div>
               </div>
             )}
           </div>
@@ -1662,10 +1687,16 @@ export function App() {
                     type="button"
                     className={`bet-mode-btn ${activeBet === b ? 'bet-mode-btn-active' : ''}`}
                     {...bindInstantControl(`bet-mode-${b}`, () => selectBetMode(b), 10)}
-                    disabled={phase !== 'ready' || engine.pendingRebet}
+                    disabled={phase !== 'ready' || betLocked}
                     aria-pressed={activeBet === b}
                     data-testid={`bet-mode-${b}`}
-                    title={engine.pendingRebet ? '再遊技中は直前の規定数に固定されます' : `${b}枚掛けに切り替えます（キー ${b}）`}
+                    title={
+                      engine.pendingRebet
+                        ? '再遊技中は直前の規定数に固定されます'
+                        : inBonus
+                          ? `ボーナス中は${machine.bet}枚掛けに固定されます`
+                          : `${b}枚掛けに切り替えます（キー ${b}）`
+                    }
                   >
                     <span>{b}枚掛け</span>
                     <kbd>{b}</kbd>
@@ -1865,7 +1896,7 @@ export function App() {
                           const value = entry.roles.join('+');
                           return (
                             <option key={value} value={value}>
-                              {entry.roles.map((r) => ROLE_LABEL[r] ?? r).join(' + ')}
+                              {entry.roles.map((r) => roleLabel(machine, r, activeBet)).join(' + ')}
                             </option>
                           );
                         })}
@@ -1884,7 +1915,7 @@ export function App() {
                         >
                           {machine.bonuses.map((b) => (
                             <option key={b.id} value={b.id}>
-                              {ROLE_LABEL[b.id] ?? b.id}
+                              {roleLabel(machine, b.id)}
                             </option>
                           ))}
                         </select>

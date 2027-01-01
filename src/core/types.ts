@@ -168,6 +168,8 @@ export interface CarryoverDef {
 
 export interface BetModeDef {
   bet: number;
+  /** この規定数で有効なライン（省略時は規定数に応じた標準ライン: 1枚=中段のみ / 2枚=水平3ライン / 3枚=machine.lines） */
+  lines?: readonly (readonly number[])[];
   lottery: {
     base: readonly WeightedEntry[];
     settingOverrides?: Record<string, readonly WeightedEntry[]>;

@@ -85,10 +85,11 @@ function runPipeline(def: MachineDef, withCompliance: boolean): ValidationView {
       errors.push(`配列検証 NG: リプレイ取りこぼし ${layout.replayMisses} 件 — リプレイ図柄の間隔が 5 コマを超えています`);
     }
     for (const v of layout.violationExamples.slice(0, 3)) {
+      const betLabel = v.bet !== undefined ? `${v.bet}枚掛け ` : '';
       errors.push(
         v.kind === 'kick'
-          ? `　例: フラグ[${v.flags.join('+') || 'ハズレ'}] の停止位置 [${v.stops.join(',')}] で ${v.wonRole} が揃ってしまう`
-          : `　例: リプレイ成立時に停止位置 [${v.stops.join(',')}] で取りこぼす`,
+          ? `　例: ${betLabel}フラグ[${v.flags.join('+') || 'ハズレ'}] の停止位置 [${v.stops.join(',')}] で ${v.wonRole} が揃ってしまう`
+          : `　例: ${betLabel}リプレイ成立時に停止位置 [${v.stops.join(',')}] で取りこぼす`,
       );
     }
     if (errors.length > 0) {

@@ -27,6 +27,22 @@ export function payoutFor(machine: MachineDef, role: RoleDef, bet?: number): num
   return betModeOf(machine, bet)?.payoutOverrides?.[role.id] ?? role.payout;
 }
 
+/** 指定規定数で有効なライン一覧（未指定時は 1枚=中段のみ / 2枚=水平3ライン / 3枚=machine.lines） */
+export function linesFor(machine: MachineDef, bet?: number): readonly (readonly number[])[] {
+  const effectiveBet = bet ?? machine.bet;
+  const mode = betModeOf(machine, effectiveBet);
+  if (mode?.lines && mode.lines.length > 0) return mode.lines;
+  if (effectiveBet === 1) {
+    const center = machine.lines.filter((line) => line.every((row) => row === 1));
+    return center.length > 0 ? center : machine.lines;
+  }
+  if (effectiveBet === 2) {
+    const horizontal = machine.lines.filter((line) => line.every((row) => row === line[0]));
+    return horizontal.length > 0 ? horizontal : machine.lines;
+  }
+  return machine.lines;
+}
+
 /** 指定規定数で参照する抽選テーブル（base / settingOverrides） */
 export function lotteryFor(
   machine: MachineDef,

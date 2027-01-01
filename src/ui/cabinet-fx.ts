@@ -1,6 +1,7 @@
 // 筐体演出の純関数部分: リールランプの点灯パターン・状態ランプ・払い出しの刻み。
 // App.tsx はここで決めた「何をいつ光らせるか」をそのまま描画・スケジュールするだけで、
 // 抽選・制御・精算の結果（GameEvent / EngineState）には一切書き戻さない。
+import { linesFor } from '../core/bet-modes.js';
 import { winningLines } from '../core/judge.js';
 import { COINS_PER_SFX, COIN_STEP_SEC } from '../core/sfx/sfx-design.js';
 import type { MachineDef } from '../core/types.js';
@@ -19,10 +20,15 @@ export const FLASH_CYCLES = 5;
  * 全リール停止後に点灯させる段。リールごとに「入賞ラインが通る行（0=下段, 1=中段, 2=上段）」の集合。
  * 入賞が無ければ null（= 全段点灯のまま。実機もハズレでは消灯しない）
  */
-export function litRows(machine: MachineDef, stops: readonly number[]): ReadonlySet<number>[] | null {
-  const lines = winningLines(machine, stops);
+export function litRows(
+  machine: MachineDef,
+  stops: readonly number[],
+  bet?: number,
+): ReadonlySet<number>[] | null {
+  const activeLines = linesFor(machine, bet);
+  const lines = winningLines(machine, stops, bet);
   if (lines.length === 0) return null;
-  return machine.strips.map((_, reel) => new Set(lines.map((i) => machine.lines[i]![reel]!)));
+  return machine.strips.map((_, reel) => new Set(lines.map((i) => activeLines[i]![reel]!)));
 }
 
 /** 点灯行の集合 → ReelColumn の lamps（[上, 中, 下]）。null は全段点灯 */

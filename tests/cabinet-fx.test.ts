@@ -3,6 +3,7 @@
 import { describe, expect, it } from 'vitest';
 import { winningLines, winsAt } from '../src/core/judge.js';
 import { COINS_PER_SFX } from '../src/core/sfx/sfx-design.js';
+import { parrondoMachine } from '../src/machines/parrondo.js';
 import { sampleAType } from '../src/machines/sample-a.js';
 import {
   COIN_TICK_MS,
@@ -68,6 +69,31 @@ describe('入賞ラインの点灯', () => {
     expect(flashLamps(true)).toEqual([FLASH_LEVEL, FLASH_LEVEL, FLASH_LEVEL]);
     expect(flashLamps(false)).toEqual([0, 0, 0]);
     expect(FLASH_LEVEL).toBeGreaterThan(1);
+  });
+
+  it('パロンド機1枚掛けは斜め揃いのみの停止形で消灯し、中段揃いのみ中段が点灯する', () => {
+    const n = parrondoMachine.frames;
+    let diagStops: number[] | null = null;
+    outer: for (let a = 0; a < n; a++) {
+      for (let b = 0; b < n; b++) {
+        for (let c = 0; c < n; c++) {
+          const lines3 = winningLines(parrondoMachine, [a, b, c], 3);
+          if (lines3.length > 0 && lines3.every((i) => i === 3 || i === 4)) {
+            diagStops = [a, b, c];
+            break outer;
+          }
+        }
+      }
+    }
+    expect(diagStops).not.toBeNull();
+    expect(litRows(parrondoMachine, diagStops!, 1)).toBeNull();
+    const rows3 = litRows(parrondoMachine, diagStops!, 3)!;
+    expect(rows3.some((r) => r.has(0) || r.has(2))).toBe(true);
+
+    const centerStops = stopsShowing('bell', 1);
+    const rows1 = litRows(parrondoMachine, centerStops, 1)!;
+    expect(rows1).toHaveLength(3);
+    for (const r of rows1) expect([...r]).toEqual([1]);
   });
 });
 

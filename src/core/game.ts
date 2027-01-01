@@ -169,7 +169,11 @@ export class GameSession {
     const release = currentRelease(machine, s);
 
     // --- ベット ---
-    const effectiveBet = s.pendingRebet ? (s.lastBet ?? machine.bet) : (chosenBet ?? machine.bet);
+    const effectiveBet = s.pendingRebet
+      ? (s.lastBet ?? machine.bet)
+      : s.base.type === 'bonus'
+        ? machine.bet
+        : (chosenBet ?? machine.bet);
     this.betMode = effectiveBet;
     this.bet = s.pendingRebet ? 0 : effectiveBet;
     s.lastBet = effectiveBet;
@@ -235,7 +239,7 @@ export class GameSession {
 
   private ctxFor(active: ReadonlySet<RoleId>): ControlContext {
     const rawKey = [...active].sort().join(',');
-    const key = this.machine.betModes ? `${this.betMode}|${rawKey}` : rawKey;
+    const key = `${this.betMode}|${rawKey}`;
     let ctx = this.ctxCache?.get(key);
     if (!ctx) {
       ctx = new ControlContext(this.machine, active, this.betMode);
@@ -293,7 +297,7 @@ export class GameSession {
     // 代表役は有効役を優先して選ぶ
     const rolesById = new Map(machine.roles.map((r) => [r.id, r]));
     const byPattern = new Map<string, RoleId[]>();
-    for (const win of winsAt(machine, stops)) {
+    for (const win of winsAt(machine, stops, this.betMode)) {
       const key = patternKey(rolesById.get(win)!);
       const ids = byPattern.get(key);
       if (ids) ids.push(win);
